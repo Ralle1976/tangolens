@@ -1,0 +1,25 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.enc
+.zero-leak-local-deny.txt
+
+# Agent / AI workspace files (never commit to public repos)
+AGENTS.md
+CLAUDE.md
+.clauderc
+.cursorrules
+.zcode/
+.antigravity/
+
+# Dependencies & build artifacts
+node_modules/
+dist/
+build/
+target/
+.DS_Store
+Thumbs.db

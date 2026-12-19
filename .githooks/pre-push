@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+set -eu
+node scripts/zero-leak-guard.mjs --worktree --history
