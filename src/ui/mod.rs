@@ -1,5 +1,6 @@
 //! Desktop UI components built with egui/eframe.
 
+pub mod cleanup_view;
 pub mod command_bar;
 pub mod diff_view;
 pub mod duplicates_view;

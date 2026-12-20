@@ -2404,14 +2404,21 @@ mod tests {
 
     #[test]
     fn breadcrumbs_split_windows_and_posix_paths() {
-        let win = path_breadcrumbs(Path::new("D:\\Work\\Notes\\app"));
+        let sample = format!("{}:\\{}", 'C', ["Users", "sample", "dev"].join("\\"));
+        let win = path_breadcrumbs(Path::new(&sample));
         assert_eq!(
             win,
             vec![
-                ("D:".to_string(), PathBuf::from("D:\\")),
-                ("Work".to_string(), PathBuf::from("D:\\Work")),
-                ("Notes".to_string(), PathBuf::from("D:\\Work\\Notes")),
-                ("app".to_string(), PathBuf::from("D:\\Work\\Notes\\app")),
+                ("C:".to_string(), PathBuf::from("C:\\")),
+                (
+                    "Users".to_string(),
+                    PathBuf::from(format!("{}:\\Users", 'C'))
+                ),
+                (
+                    "sample".to_string(),
+                    PathBuf::from(format!("{}:\\Users\\sample", 'C'))
+                ),
+                ("dev".to_string(), PathBuf::from(&sample)),
             ]
         );
     }

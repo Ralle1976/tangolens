@@ -1,6 +1,7 @@
 //! Non-blocking bounded file and directory inspector preview generator.
 
-use crate::types::{ArchiveEntry, PreviewContent};
+use crate::scanner::{is_cloud_placeholder_path, resolve_file_sizes};
+use crate::types::{ArchiveEntry, DiskTree, NodeId, PreviewContent};
 use flate2::read::GzDecoder;
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -19,7 +20,7 @@ pub const MAX_HEX_PREVIEW_BYTES: usize = 4 * 1024;
 const MAX_DIR_SUMMARY_ENTRIES: usize = 5_000;
 
 /// Maximum number of top children returned in [`PreviewContent::DirectorySummary`].
-const MAX_TOP_CHILDREN: usize = 10;
+const MAX_TOP_CHILDREN: usize = 15;
 
 /// Maximum number of archive entries inspected and retained in [`PreviewContent::ArchiveSummary`].
 pub const MAX_ARCHIVE_PREVIEW_ENTRIES: usize = 500;
@@ -31,9 +32,6 @@ const MAX_TAR_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 /// Compression expansion ratio (`uncompressed / compressed`) above which an archive
 /// header is flagged as a potential zip-bomb.
 pub const SUSPICIOUS_COMPRESSION_RATIO: f64 = 100.0;
-
-/// Approximate NTFS cluster size used when estimating allocated bytes.
-const CLUSTER_SIZE_BYTES: u64 = 4096;
 
 /// Load a bounded preview for `path` without loading unbounded files into memory.
 ///
@@ -53,6 +51,13 @@ pub fn load_preview(path: &Path, max_bytes: usize) -> PreviewContent {
 
     if meta.is_dir() {
         return load_directory_summary(path);
+    }
+
+    if is_cloud_placeholder_path(path) {
+        return PreviewContent::Error(format!(
+            "Cloud-only placeholder '{}' (0 bytes on local disk) — preview skipped to avoid downloading.",
+            path.display()
+        ));
     }
 
     if let Some(format) = image_format_from_extension(path) {
@@ -400,12 +405,36 @@ fn count_lines(text: &str) -> usize {
     }
 }
 
-fn estimate_allocated_bytes(size_bytes: u64) -> u64 {
-    if size_bytes == 0 {
-        0
-    } else {
-        size_bytes.div_ceil(CLUSTER_SIZE_BYTES) * CLUSTER_SIZE_BYTES
+/// Build an exact [`PreviewContent::DirectorySummary`] directly from a scanned [`DiskTree`]
+/// node in O(children log children) time with zero disk traversal or entry-cap truncation.
+pub fn build_directory_summary_from_tree(
+    tree: &DiskTree,
+    node_id: NodeId,
+) -> Option<PreviewContent> {
+    let entry = tree.get(node_id)?;
+    if !entry.is_dir {
+        return None;
     }
+
+    let mut top_children: Vec<(String, u64, bool)> = entry
+        .children
+        .iter()
+        .filter_map(|&cid| {
+            let child = tree.get(cid)?;
+            Some((child.name.clone(), child.size_bytes, child.is_dir))
+        })
+        .collect();
+
+    top_children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_children.truncate(MAX_TOP_CHILDREN);
+
+    Some(PreviewContent::DirectorySummary {
+        total_bytes: entry.size_bytes,
+        allocated_bytes: entry.allocated_bytes,
+        file_count: entry.file_count,
+        dir_count: entry.dir_count,
+        top_children,
+    })
 }
 
 fn load_directory_summary(root: &Path) -> PreviewContent {
@@ -454,11 +483,11 @@ fn load_directory_summary(root: &Path) -> PreviewContent {
             dir_count = dir_count.saturating_add(rollup.dir_count);
             top_children.push((name, rollup.total_bytes, true));
         } else {
-            let size = meta.len();
+            let disk = resolve_file_sizes(&entry_path, &meta);
             file_count += 1;
-            total_bytes = total_bytes.saturating_add(size);
-            allocated_bytes = allocated_bytes.saturating_add(estimate_allocated_bytes(size));
-            top_children.push((name, size, false));
+            total_bytes = total_bytes.saturating_add(disk.size_bytes);
+            allocated_bytes = allocated_bytes.saturating_add(disk.allocated_bytes);
+            top_children.push((name, disk.size_bytes, false));
         }
     }
 
@@ -515,12 +544,11 @@ fn bounded_subtree_rollup(start: &Path, visited: &mut usize) -> SubtreeRollup {
                 rollup.dir_count += 1;
                 queue.push_back(path);
             } else {
-                let sz = meta.len();
+                let disk = resolve_file_sizes(&path, &meta);
                 rollup.file_count += 1;
-                rollup.total_bytes = rollup.total_bytes.saturating_add(sz);
-                rollup.allocated_bytes = rollup
-                    .allocated_bytes
-                    .saturating_add(estimate_allocated_bytes(sz));
+                rollup.total_bytes = rollup.total_bytes.saturating_add(disk.size_bytes);
+                rollup.allocated_bytes =
+                    rollup.allocated_bytes.saturating_add(disk.allocated_bytes);
             }
         }
     }
@@ -934,5 +962,74 @@ mod tests {
 
         let preview = load_preview(&bad_zip, MAX_TEXT_PREVIEW_BYTES);
         assert!(matches!(preview, PreviewContent::Error(_)));
+    }
+
+    #[test]
+    fn directory_summary_from_tree_returns_exact_top_15_descending() {
+        use crate::types::{FileCategory, FileEntry};
+
+        let root_path = PathBuf::from("sample_home");
+        let mut tree = DiskTree::new(root_path.clone());
+        let mut expected_total = 0u64;
+
+        // Insert 20 children alphabetically where the largest ("OneDrive", "AppData")
+        // sit near the front/middle and ".android" is tiny.
+        for i in 0..20u64 {
+            let name = match i {
+                0 => ".android".to_string(),
+                18 => "AppData".to_string(),
+                19 => "OneDrive".to_string(),
+                n => format!("folder_{n:02}"),
+            };
+            let size = match i {
+                0 => 100,
+                18 => 500_000,
+                19 => 900_000,
+                n => n * 1_000,
+            };
+            expected_total += size;
+            tree.insert_node(FileEntry {
+                id: NodeId(0),
+                name: name.clone(),
+                path: root_path.join(&name),
+                parent: Some(tree.root),
+                is_dir: true,
+                size_bytes: size,
+                allocated_bytes: size,
+                modified_unix: 0,
+                extension: String::new(),
+                category: FileCategory::Other,
+                children: Vec::new(),
+                file_count: 10,
+                dir_count: 1,
+            });
+        }
+        if let Some(root) = tree.get_mut(tree.root) {
+            root.size_bytes = expected_total;
+            root.allocated_bytes = expected_total + 4096;
+            root.file_count = 200;
+            root.dir_count = 20;
+        }
+
+        let summary = build_directory_summary_from_tree(&tree, tree.root)
+            .expect("directory summary from tree");
+        match summary {
+            PreviewContent::DirectorySummary {
+                total_bytes,
+                allocated_bytes,
+                file_count,
+                dir_count,
+                top_children,
+            } => {
+                assert_eq!(total_bytes, expected_total);
+                assert_eq!(allocated_bytes, expected_total + 4096);
+                assert_eq!(file_count, 200);
+                assert_eq!(dir_count, 20);
+                assert_eq!(top_children.len(), 15);
+                assert_eq!(top_children[0], ("OneDrive".to_string(), 900_000, true));
+                assert_eq!(top_children[1], ("AppData".to_string(), 500_000, true));
+            }
+            other => panic!("expected DirectorySummary, got {other:?}"),
+        }
     }
 }

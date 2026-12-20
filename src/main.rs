@@ -11,7 +11,23 @@ fn default_bookmarks_path() -> Option<PathBuf> {
         .map(|base| base.join("TangoLens").join("bookmarks.json"))
 }
 
+#[cfg(windows)]
+fn enable_per_monitor_dpi_v2() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> isize;
+    }
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_per_monitor_dpi_v2() {}
+
 fn main() -> eframe::Result<()> {
+    enable_per_monitor_dpi_v2();
     let args = match CliArgs::from_env() {
         Ok(parsed) => parsed,
         Err(err) => {

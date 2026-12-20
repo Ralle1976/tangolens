@@ -1,24 +1,30 @@
 //! Application controller, CLI handling, background worker wiring, and eframe UI integration.
 
 use crate::diff::{compare_directories, BookmarksStore};
-use crate::duplicates::find_duplicates;
+use crate::duplicates::{find_duplicates, find_duplicates_with_progress, DuplicateProgress};
 use crate::ops::{
     copy_item, move_item, open_with_default, recycle_items, rename_item, reveal_in_explorer,
 };
-use crate::preview::{load_preview, MAX_HEX_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES};
+use crate::preview::{
+    build_directory_summary_from_tree, load_preview, MAX_HEX_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES,
+};
 use crate::proof_render::render_proof_suite;
 use crate::scanner::{
-    discover_drives, scan_directory_sync, spawn_scan, DriveInfo, ScanHandle, ScanHistograms,
-    ScanOptions,
+    discover_drives, is_cloud_placeholder_path, merge_drive_trees, scan_directory_sync,
+    spawn_multi_scan, spawn_scan, DriveInfo, ScanHandle, ScanHistograms, ScanOptions,
 };
 use crate::search::{search_with_sort, SearchSortMode};
 use crate::treemap::{layout_squarified, RectBounds};
+use crate::triage::{analyze_tree, is_protected_system_path, TriageReport};
 use crate::types::{
     AppViewMode, BookmarkEntry, DiskTree, DuplicateGroup, FileCategory, FileEntry, FolderSyncPlan,
     NodeId, PreviewContent, QuickFilterChip, ScanProgress, SearchHit, SearchQuery, SyncActionKind,
     ThemeMode,
 };
-use crate::ui::command_bar::{render_command_bar, CommandAction, CommandBarState};
+use crate::ui::cleanup_view::{render_cleanup_view, CleanupAction, CleanupViewState};
+use crate::ui::command_bar::{
+    render_command_bar, ActiveScanStatus, CommandAction, CommandBarState,
+};
 use crate::ui::diff_view::{render_diff_view, DiffViewAction, DiffViewState};
 use crate::ui::duplicates_view::{
     render_duplicates_view, safe_trash_paths, DuplicatesAction, DuplicatesViewState,
@@ -28,12 +34,14 @@ use crate::ui::inspector::{render_inspector, InspectorAction, InspectorState};
 use crate::ui::theme::{apply_theme, TangoTheme};
 use crate::ui::treemap_view::{render_treemap_view, TreemapAction, TreemapViewState};
 use crate::ui::{format_bytes, truncate_middle};
+use crate::watcher::DirWatcher;
 use eframe::egui;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Parsed command-line options for TangoLens.
@@ -295,6 +303,81 @@ pub fn run_proof_shots(scan_dir: Option<&Path>, out_dir: &Path) -> Result<Vec<Pa
     render_proof_suite(&scan.tree, &dups, out_dir)
 }
 
+/// Cached result for an already-scanned drive or root directory so switching
+/// between drives (`C:`, `E:`, `G:`) is instantaneous and preserves prior scans and duplicates.
+#[derive(Clone)]
+struct CachedDriveScan {
+    tree: Arc<DiskTree>,
+    histograms: ScanHistograms,
+    progress: ScanProgress,
+    skipped_cloud_files: u64,
+    scanned_root: PathBuf,
+    duplicates: Option<Vec<DuplicateGroup>>,
+    duplicates_status: Option<String>,
+}
+
+/// Cached merged virtual `"All Drives"` result keyed by weak pointers to each source drive tree.
+#[derive(Clone)]
+struct CachedAllDrives {
+    source_trees: Vec<(PathBuf, Weak<DiskTree>)>,
+    tree: Arc<DiskTree>,
+    histograms: ScanHistograms,
+    total_files: u64,
+    total_dirs: u64,
+    total_bytes: u64,
+    total_cloud: u64,
+    duplicates: Option<Vec<DuplicateGroup>>,
+    duplicates_status: Option<String>,
+}
+
+impl CachedAllDrives {
+    fn matches_current(
+        &self,
+        targets: &[PathBuf],
+        drive_cache: &HashMap<PathBuf, CachedDriveScan>,
+    ) -> bool {
+        if self.source_trees.len() != targets.len() {
+            return false;
+        }
+        let mut sorted_targets: Vec<&PathBuf> = targets.iter().collect();
+        sorted_targets.sort();
+        for (target, (src_root, src_weak)) in sorted_targets.iter().zip(self.source_trees.iter()) {
+            if *target != src_root {
+                return false;
+            }
+            let Some(cached) = drive_cache.get(*target) else {
+                return false;
+            };
+            let Some(src_arc) = src_weak.upgrade() else {
+                return false;
+            };
+            if !Arc::ptr_eq(&src_arc, &cached.tree) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct MergedAllDrivesPayload {
+    source_trees: Vec<(PathBuf, Weak<DiskTree>)>,
+    tree: Arc<DiskTree>,
+    histograms: ScanHistograms,
+    total_files: u64,
+    total_dirs: u64,
+    total_bytes: u64,
+    total_cloud: u64,
+    start_dups: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DupCacheKey {
+    Drive(PathBuf),
+    AllDrives,
+}
+
+type CompareWorkerResult = Result<(FolderSyncPlan, usize, usize, u64, Option<PathBuf>), String>;
+
 /// Main desktop application state implementing [`eframe::App`].
 pub struct TangoLensApp {
     pub view_mode: AppViewMode,
@@ -305,22 +388,41 @@ pub struct TangoLensApp {
     pub explorer: DualExplorerState,
     pub treemap: TreemapViewState,
     pub duplicates_state: DuplicatesViewState,
+    pub cleanup_state: CleanupViewState,
+    pub triage_report: TriageReport,
     pub diff_state: DiffViewState,
     pub diff_plan: Option<FolderSyncPlan>,
+    compare_rx: Option<mpsc::Receiver<CompareWorkerResult>>,
+    compare_scanning: bool,
     pub inspector_state: InspectorState,
     drives: Vec<DriveInfo>,
     tree: Option<Arc<DiskTree>>,
     histograms: ScanHistograms,
     scan_root: Option<PathBuf>,
     scan_progress: Option<ScanProgress>,
-    active_scan: Option<ScanHandle>,
+    scan_progresses: HashMap<PathBuf, ScanProgress>,
+    drive_cache: HashMap<PathBuf, CachedDriveScan>,
+    all_drives_cache: Option<CachedAllDrives>,
+    merge_rx: Option<mpsc::Receiver<MergedAllDrivesPayload>>,
+    merging_all_drives: bool,
+    active_scans: Vec<(PathBuf, ScanHandle)>,
+    all_drives_mode: bool,
+    all_drives_targets: Vec<PathBuf>,
     duplicates: Vec<DuplicateGroup>,
+    duplicates_computed: bool,
     dup_rx: Option<mpsc::Receiver<Vec<DuplicateGroup>>>,
+    dup_progress_rx: Option<mpsc::Receiver<DuplicateProgress>>,
+    dup_progress: Option<DuplicateProgress>,
     dup_cancel: Option<Arc<AtomicBool>>,
+    dup_scan_key: Option<DupCacheKey>,
+    dup_scan_tree: Option<Weak<DiskTree>>,
     duplicates_scanning: bool,
+    watcher: Option<DirWatcher>,
     selected_path: Option<PathBuf>,
     preview_cache: Option<(PathBuf, bool, PreviewContent)>,
     preview_rx: Option<(PathBuf, bool, mpsc::Receiver<PreviewContent>)>,
+    synthesized_inspector_cache: Option<(PathBuf, Option<FileEntry>)>,
+    last_pixels_per_point: f32,
     search_hits: Vec<SearchHit>,
     search_sort: SearchSortMode,
     last_search_text: String,
@@ -378,22 +480,41 @@ impl TangoLensApp {
             explorer,
             treemap: TreemapViewState::default(),
             duplicates_state: DuplicatesViewState::new(),
+            cleanup_state: CleanupViewState::default(),
+            triage_report: TriageReport::default(),
             diff_state,
             diff_plan: None,
+            compare_rx: None,
+            compare_scanning: false,
             inspector_state: InspectorState::new(),
             drives,
             tree: None,
             histograms: ScanHistograms::default(),
             scan_root: None,
             scan_progress: None,
-            active_scan: None,
+            scan_progresses: HashMap::new(),
+            drive_cache: HashMap::new(),
+            all_drives_cache: None,
+            merge_rx: None,
+            merging_all_drives: false,
+            active_scans: Vec::new(),
+            all_drives_mode: false,
+            all_drives_targets: Vec::new(),
             duplicates: Vec::new(),
+            duplicates_computed: false,
             dup_rx: None,
+            dup_progress_rx: None,
+            dup_progress: None,
             dup_cancel: None,
+            dup_scan_key: None,
+            dup_scan_tree: None,
             duplicates_scanning: false,
+            watcher: None,
             selected_path: None,
             preview_cache: None,
             preview_rx: None,
+            synthesized_inspector_cache: None,
+            last_pixels_per_point: 0.0,
             search_hits: Vec::new(),
             search_sort: SearchSortMode::Relevance,
             last_search_text: String::new(),
@@ -435,23 +556,94 @@ impl TangoLensApp {
         }
     }
 
-    /// Launch a non-blocking background directory scan at `root`.
-    pub fn start_scan(&mut self, root: PathBuf) {
-        let norm_root = normalize_scan_path(&root);
-        self.cancel_scan();
-
+    fn cancel_duplicate_scan(&mut self) {
         if let Some(cancel) = self.dup_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         self.dup_rx = None;
+        self.dup_progress_rx = None;
+        self.dup_progress = None;
+        self.dup_scan_key = None;
+        self.dup_scan_tree = None;
         self.duplicates_scanning = false;
+    }
+
+    fn is_scanning_any(&self) -> bool {
+        !self.active_scans.is_empty() || self.merging_all_drives || self.compare_scanning
+    }
+
+    fn refresh_triage_report(&mut self) {
+        if let Some(tree) = &self.tree {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            self.triage_report = analyze_tree(tree, &self.duplicates, now_unix);
+            self.cleanup_state.sync_with_report(&self.triage_report);
+        } else {
+            self.triage_report = TriageReport::default();
+            self.cleanup_state.sync_with_report(&self.triage_report);
+        }
+    }
+
+    fn current_dup_cache_key(&self) -> Option<DupCacheKey> {
+        if self.all_drives_mode {
+            Some(DupCacheKey::AllDrives)
+        } else {
+            self.scan_root.clone().map(DupCacheKey::Drive)
+        }
+    }
+
+    fn restart_watcher_for_active_scope(&mut self) {
+        if !self.command_bar.watch_enabled {
+            self.watcher = None;
+            self.command_bar.watch_dirty = false;
+            return;
+        }
+        let roots: Vec<PathBuf> = if self.all_drives_mode {
+            self.all_drives_targets.clone()
+        } else if let Some(sr) = &self.scan_root {
+            vec![sr.clone()]
+        } else {
+            Vec::new()
+        };
+        self.command_bar.watch_dirty = false;
+        self.watcher = DirWatcher::start(roots);
+    }
+
+    /// Launch a non-blocking background directory scan at `root` without wiping other cached drives.
+    pub fn start_scan(&mut self, root: PathBuf) {
+        let norm_root = normalize_scan_path(&root);
+        self.all_drives_mode = false;
+        self.command_bar.all_drives_active = false;
+        self.command_bar.watch_dirty = false;
+
+        // Cancel any previous in-flight scan targeting this exact same root only.
+        self.active_scans.retain(|(existing_root, handle)| {
+            if *existing_root == norm_root {
+                handle.cancel();
+                false
+            } else {
+                true
+            }
+        });
+
+        self.cancel_duplicate_scan();
+        self.duplicates.clear();
+        self.duplicates_computed = false;
+        self.duplicates_state.last_status = None;
+        self.tree = None;
+        self.triage_report = TriageReport::default();
+        self.cleanup_state.sync_with_report(&self.triage_report);
+        self.treemap.invalidate_cache();
 
         self.scan_root = Some(norm_root.clone());
-        self.scan_progress = Some(ScanProgress {
+        let initial_prog = ScanProgress {
             current_path: Some(norm_root.clone()),
             ..Default::default()
-        });
-        self.status_message = Some((format!("Scanning {}...", norm_root.display()), false));
+        };
+        self.scan_progress = Some(initial_prog.clone());
+        self.scan_progresses.insert(norm_root.clone(), initial_prog);
 
         // Keep active explorer pane aligned when switching scan root.
         self.explorer
@@ -460,76 +652,555 @@ impl TangoLensApp {
         self.sync_active_drive_chip(&norm_root);
 
         let handle = spawn_scan(&norm_root, ScanOptions::default());
-        self.active_scan = Some(handle);
+        self.active_scans.push((norm_root.clone(), handle));
+        self.restart_watcher_for_active_scope();
+        self.sync_command_bar_scan_state();
+
+        let status = self
+            .command_bar
+            .scan_status
+            .as_ref()
+            .map(ActiveScanStatus::format_summary)
+            .unwrap_or_else(|| format!("Scanning {}...", norm_root.display()));
+        self.status_message = Some((status, false));
     }
 
-    /// Cancel an in-progress background scan cleanly.
+    /// Switch immediately to an already-cached drive scan (with zero re-scan and zero re-hash),
+    /// focus an already-running scan without restarting it, or launch a new scan if neither exists.
+    pub fn select_or_scan_drive(&mut self, mount_point: PathBuf) {
+        let norm = normalize_scan_path(&mount_point);
+        self.all_drives_mode = false;
+        self.command_bar.all_drives_active = false;
+        self.sync_active_drive_chip(&norm);
+
+        if self.drive_cache.contains_key(&norm) {
+            self.activate_cached_drive(&norm);
+        } else if self.active_scans.iter().any(|(r, _)| r == &norm) {
+            // Focus the in-progress scan without cancelling or restarting any running scan.
+            self.cancel_duplicate_scan();
+            self.duplicates.clear();
+            self.duplicates_computed = false;
+            self.duplicates_state.last_status = None;
+            self.tree = None;
+            self.treemap.invalidate_cache();
+            self.scan_root = Some(norm.clone());
+            self.scan_progress = self.scan_progresses.get(&norm).cloned();
+            self.explorer
+                .active_pane_state_mut()
+                .navigate_to(norm.clone());
+            self.restart_watcher_for_active_scope();
+            self.sync_command_bar_scan_state();
+            let status = self
+                .command_bar
+                .scan_status
+                .as_ref()
+                .map(ActiveScanStatus::format_summary)
+                .unwrap_or_else(|| format!("Scanning {}...", norm.display()));
+            self.status_message = Some((status, false));
+        } else {
+            self.start_scan(norm);
+        }
+    }
+
+    fn activate_cached_drive(&mut self, key: &Path) {
+        let Some(cached) = self.drive_cache.get(key).cloned() else {
+            return;
+        };
+        let root_id = cached.tree.root;
+        let root_path = cached.tree.get(root_id).map(|e| e.path.clone());
+        let files = cached.progress.scanned_files;
+        let dirs = cached.progress.scanned_dirs;
+        let bytes = cached.progress.scanned_bytes;
+        let cloud = cached.skipped_cloud_files;
+
+        let target_key = DupCacheKey::Drive(key.to_path_buf());
+        if self.dup_scan_key.as_ref() != Some(&target_key) {
+            self.cancel_duplicate_scan();
+        }
+
+        self.tree = Some(cached.tree);
+        self.histograms = cached.histograms;
+        self.scan_progress = Some(cached.progress);
+        self.scan_root = Some(cached.scanned_root.clone());
+        self.treemap.invalidate_cache();
+        self.treemap.current_root = root_id;
+        self.treemap.selected = Some(root_id);
+        self.explorer
+            .active_pane_state_mut()
+            .navigate_to(cached.scanned_root);
+
+        // Restore cached duplicates in O(1) from RAM — ZERO re-hashing!
+        if let Some(dups) = cached.duplicates {
+            let status = cached.duplicates_status.unwrap_or_else(|| {
+                format!("Duplicate scan complete: {} group(s) found.", dups.len())
+            });
+            self.duplicates = dups;
+            self.duplicates_computed = true;
+            self.duplicates_state.sync_with_groups(&self.duplicates);
+            self.duplicates_state.last_status = Some(status);
+        } else {
+            self.duplicates.clear();
+            self.duplicates_computed = false;
+            self.duplicates_state.last_status = cached.duplicates_status;
+        }
+
+        if let Some(rp) = root_path {
+            self.select_path_for_preview(Some(rp));
+        }
+        self.refresh_triage_report();
+        self.refresh_search();
+        self.restart_watcher_for_active_scope();
+        self.sync_command_bar_scan_state();
+
+        let cloud_note = if cloud > 0 {
+            format!(" · {cloud} cloud placeholders skipped")
+        } else {
+            String::new()
+        };
+        self.status_message = Some((
+            format!(
+                "Switched to cached {}: {files} files, {dirs} folders ({}){cloud_note}",
+                key.display(),
+                format_bytes(bytes)
+            ),
+            false,
+        ));
+    }
+
+    fn activate_cached_all_drives(&mut self, cached: CachedAllDrives) {
+        let root_id = cached.tree.root;
+        let root_path = cached.tree.get(root_id).map(|e| e.path.clone());
+        let drive_count = cached.source_trees.len();
+        let total_files = cached.total_files;
+        let total_dirs = cached.total_dirs;
+        let total_bytes = cached.total_bytes;
+        let total_cloud = cached.total_cloud;
+
+        if self.dup_scan_key.as_ref() != Some(&DupCacheKey::AllDrives) {
+            self.cancel_duplicate_scan();
+        }
+
+        self.tree = Some(cached.tree);
+        self.histograms = cached.histograms;
+        self.treemap.invalidate_cache();
+        self.treemap.current_root = root_id;
+        self.treemap.selected = Some(root_id);
+
+        if let Some(dups) = cached.duplicates {
+            let status = cached.duplicates_status.unwrap_or_else(|| {
+                format!("Duplicate scan complete: {} group(s) found.", dups.len())
+            });
+            self.duplicates = dups;
+            self.duplicates_computed = true;
+            self.duplicates_state.sync_with_groups(&self.duplicates);
+            self.duplicates_state.last_status = Some(status);
+        } else {
+            self.duplicates.clear();
+            self.duplicates_computed = false;
+            self.duplicates_state.last_status = cached.duplicates_status;
+        }
+
+        if let Some(rp) = root_path {
+            self.preview_cache = None;
+            self.select_path_for_preview(Some(rp));
+        }
+        self.refresh_triage_report();
+        self.refresh_search();
+        self.restart_watcher_for_active_scope();
+        self.sync_command_bar_scan_state();
+
+        let cloud_note = if total_cloud > 0 {
+            format!(" · {total_cloud} cloud placeholders skipped")
+        } else {
+            String::new()
+        };
+        self.status_message = Some((
+            format!(
+                "All Drives ({drive_count} drives, cached): {total_files} files, {total_dirs} folders ({}){cloud_note}",
+                format_bytes(total_bytes)
+            ),
+            false,
+        ));
+    }
+
+    /// Launch concurrent scans across all mounted drives with non-zero capacity into per-drive caches
+    /// and a combined `"All Drives"` virtual treemap view (merged asynchronously off the UI thread).
+    pub fn start_scan_all_drives(&mut self, force_rescan: bool) {
+        self.drives = discover_drives();
+        self.command_bar.refresh_drives();
+
+        let targets: Vec<PathBuf> = self
+            .drives
+            .iter()
+            .filter(|d| d.total_bytes > 0)
+            .map(|d| normalize_scan_path(&d.mount_point))
+            .collect();
+
+        if targets.is_empty() {
+            self.status_message = Some(("No mounted drives available to scan.".to_string(), true));
+            return;
+        }
+
+        if force_rescan {
+            self.cancel_scan();
+            self.all_drives_cache = None;
+            self.merge_rx = None;
+            self.merging_all_drives = false;
+            self.command_bar.watch_dirty = false;
+        }
+
+        self.all_drives_mode = true;
+        self.all_drives_targets = targets.clone();
+        self.command_bar.all_drives_active = true;
+        self.command_bar.active_drive = None;
+        self.scan_root = None;
+
+        let mut to_spawn = Vec::new();
+        for drive_root in &targets {
+            let already_running = self.active_scans.iter().any(|(r, _)| r == drive_root);
+            let already_cached = !force_rescan && self.drive_cache.contains_key(drive_root);
+            if !already_running && !already_cached {
+                self.scan_progresses.insert(
+                    drive_root.clone(),
+                    ScanProgress {
+                        current_path: Some(drive_root.clone()),
+                        ..Default::default()
+                    },
+                );
+                to_spawn.push(drive_root.clone());
+            }
+        }
+
+        if !to_spawn.is_empty() {
+            let handles = spawn_multi_scan(to_spawn, ScanOptions::default());
+            self.active_scans.extend(handles);
+        }
+
+        let any_target_running = self
+            .all_drives_targets
+            .iter()
+            .any(|t| self.active_scans.iter().any(|(r, _)| r == t));
+
+        if !force_rescan && !any_target_running {
+            if let Some(cached) = self.all_drives_cache.clone() {
+                if cached.matches_current(&self.all_drives_targets, &self.drive_cache) {
+                    self.activate_cached_all_drives(cached);
+                    return;
+                }
+            }
+            // All targets are already cached individually — merge ONCE on a background thread.
+            self.spawn_merge_all_drives(true);
+        } else {
+            // Still scanning one or more drives: do NOT merge mid-scan or cancel running scans.
+            if self.dup_scan_key.as_ref() != Some(&DupCacheKey::AllDrives) {
+                self.cancel_duplicate_scan();
+                self.duplicates.clear();
+                self.duplicates_computed = false;
+            }
+            self.tree = None;
+            self.treemap.invalidate_cache();
+            self.restart_watcher_for_active_scope();
+        }
+
+        self.sync_command_bar_scan_state();
+        if let Some(status) = &self.command_bar.scan_status {
+            self.status_message = Some((status.format_summary(), false));
+        } else if self.merging_all_drives {
+            self.status_message = Some((
+                "Merging All Drives tree in background...".to_string(),
+                false,
+            ));
+        }
+    }
+
+    fn spawn_merge_all_drives(&mut self, start_dups: bool) {
+        let mut pairs = Vec::new();
+        let mut source_trees = Vec::new();
+        let mut merged_hist = ScanHistograms::default();
+        let mut total_files = 0u64;
+        let mut total_dirs = 0u64;
+        let mut total_bytes = 0u64;
+        let mut total_cloud = 0u64;
+
+        let mut sorted_targets = self.all_drives_targets.clone();
+        sorted_targets.sort();
+
+        for drive_root in &sorted_targets {
+            if let Some(cached) = self.drive_cache.get(drive_root) {
+                pairs.push((drive_root.clone(), Arc::clone(&cached.tree)));
+                source_trees.push((drive_root.clone(), Arc::downgrade(&cached.tree)));
+                merged_hist.merge_from(&cached.histograms);
+                total_files = total_files.saturating_add(cached.progress.scanned_files);
+                total_dirs = total_dirs.saturating_add(cached.progress.scanned_dirs);
+                total_bytes = total_bytes.saturating_add(cached.progress.scanned_bytes);
+                total_cloud = total_cloud.saturating_add(cached.skipped_cloud_files);
+            }
+        }
+
+        if pairs.is_empty() {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.merge_rx = Some(rx);
+        self.merging_all_drives = true;
+        self.tree = None;
+        self.triage_report = TriageReport::default();
+        self.cleanup_state.sync_with_report(&self.triage_report);
+        self.treemap.invalidate_cache();
+        self.cancel_duplicate_scan();
+        self.duplicates.clear();
+        self.duplicates_computed = false;
+        self.status_message = Some((
+            format!("Merging {} drive trees in background...", pairs.len()),
+            false,
+        ));
+
+        let spawned = std::thread::Builder::new()
+            .name("tangolens-merge".to_string())
+            .spawn(move || {
+                let mut merged = merge_drive_trees(&pairs);
+                // Set exact dominant category on virtual "All Drives" root from merged histogram.
+                if let Some(dom_cat) = merged_hist
+                    .by_category
+                    .iter()
+                    .max_by_key(|(_, st)| st.total_bytes)
+                    .filter(|(_, st)| st.total_bytes > 0)
+                    .map(|(&cat, _)| cat)
+                {
+                    if let Some(root_node) = merged.get_mut(merged.root) {
+                        root_node.category = dom_cat;
+                    }
+                }
+                let _ = tx.send(MergedAllDrivesPayload {
+                    source_trees,
+                    tree: Arc::new(merged),
+                    histograms: merged_hist,
+                    total_files,
+                    total_dirs,
+                    total_bytes,
+                    total_cloud,
+                    start_dups,
+                });
+            });
+
+        if spawned.is_err() {
+            self.merge_rx = None;
+            self.merging_all_drives = false;
+            self.status_message =
+                Some(("Failed to spawn background merge thread.".to_string(), true));
+        }
+    }
+
+    /// Cancel all in-progress background scans cleanly.
     pub fn cancel_scan(&mut self) {
-        if let Some(handle) = self.active_scan.take() {
-            handle.cancel();
+        if !self.active_scans.is_empty() {
+            for (_, handle) in self.active_scans.drain(..) {
+                handle.cancel();
+            }
+            self.sync_command_bar_scan_state();
             self.status_message = Some(("Scan cancelled.".to_string(), false));
         }
     }
 
-    /// Launch background BLAKE3 duplicate detection over the current [`DiskTree`].
+    /// Launch background BLAKE3 duplicate detection with live stage/percentage progress.
     pub fn start_duplicate_scan(&mut self) {
         let Some(tree) = self.tree.clone() else {
             return;
         };
-        if let Some(prev_cancel) = self.dup_cancel.take() {
-            prev_cancel.store(true, Ordering::Relaxed);
-        }
+        let key = self.current_dup_cache_key();
+        self.cancel_duplicate_scan();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
+        let tree_weak = Arc::downgrade(&tree);
         let (tx, rx) = mpsc::channel();
+        let (prog_tx, prog_rx) = mpsc::channel();
+        let initial_total = tree.nodes.len() as u64;
 
         let spawned = std::thread::Builder::new()
             .name("tangolens-duplicates".to_string())
             .spawn(move || {
-                let groups = find_duplicates(&tree, 1, &cancel_worker);
+                let groups =
+                    find_duplicates_with_progress(&tree, 1, &cancel_worker, Some(&prog_tx));
                 if !cancel_worker.load(Ordering::Relaxed) {
                     let _ = tx.send(groups);
                 }
             });
 
         if spawned.is_ok() {
+            let init = DuplicateProgress {
+                stage: 1,
+                processed: 0,
+                total: initial_total,
+                percent: 0,
+            };
             self.dup_cancel = Some(cancel);
+            self.dup_scan_key = key;
+            self.dup_scan_tree = Some(tree_weak);
             self.dup_rx = Some(rx);
+            self.dup_progress_rx = Some(prog_rx);
+            self.dup_progress = Some(init.clone());
+            self.duplicates_state.last_status = Some(init.format_status());
             self.duplicates_scanning = true;
         }
     }
 
-    /// Poll active background channels (scan progress/completion, duplicates, file previews).
-    pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
-        if let Some(handle) = self.active_scan.as_ref() {
-            if let Some(latest) = handle.drain_latest_progress() {
-                self.scan_progress = Some(latest);
-            }
-            if handle.is_finished() {
-                if let Some(finished) = self.active_scan.take() {
-                    match finished.join() {
-                        Ok(result) => {
-                            let files = result.progress.scanned_files;
-                            let dirs = result.progress.scanned_dirs;
-                            let bytes = result.progress.scanned_bytes;
-                            let cancelled = result.cancelled;
-                            let root_path =
-                                result.tree.get(result.tree.root).map(|e| e.path.clone());
-                            let root_id = result.tree.root;
+    fn compute_active_scan_status(&self) -> Option<ActiveScanStatus> {
+        if self.active_scans.is_empty() {
+            return None;
+        }
 
+        if self.all_drives_mode {
+            let mut scanned_bytes = 0u64;
+            let mut scanned_files = 0u64;
+            let mut target_bytes = 0u64;
+            let total_targets = self.all_drives_targets.len().max(self.active_scans.len());
+            let mut done_count = 0usize;
+
+            let mut elapsed_ms = 0u64;
+            for target in &self.all_drives_targets {
+                if let Some(drive) = self
+                    .drives
+                    .iter()
+                    .find(|d| normalize_scan_path(&d.mount_point) == *target)
+                {
+                    target_bytes = target_bytes.saturating_add(drive.used_bytes);
+                }
+                if let Some(cached) = self.drive_cache.get(target) {
+                    if !self.active_scans.iter().any(|(r, _)| r == target) {
+                        done_count += 1;
+                        scanned_bytes = scanned_bytes.saturating_add(cached.progress.scanned_bytes);
+                        scanned_files = scanned_files.saturating_add(cached.progress.scanned_files);
+                        elapsed_ms = elapsed_ms.max(cached.progress.elapsed_ms);
+                        continue;
+                    }
+                }
+                if let Some(prog) = self.scan_progresses.get(target) {
+                    scanned_bytes = scanned_bytes.saturating_add(prog.scanned_bytes);
+                    scanned_files = scanned_files.saturating_add(prog.scanned_files);
+                    elapsed_ms = elapsed_ms.max(prog.elapsed_ms);
+                }
+            }
+
+            let estimated_pct = (target_bytes > 0).then(|| {
+                ((scanned_bytes as f64 / target_bytes as f64) * 100.0).clamp(0.0, 99.0) as f32
+            });
+
+            return Some(ActiveScanStatus {
+                label: format!("All Drives ({done_count}/{total_targets})"),
+                scanned_bytes,
+                target_bytes,
+                scanned_files,
+                estimated_pct,
+                elapsed_ms,
+            });
+        }
+
+        let (active_root, _) = self
+            .scan_root
+            .as_ref()
+            .and_then(|sr| self.active_scans.iter().find(|(r, _)| r == sr))
+            .or_else(|| self.active_scans.first())?;
+        let prog = self
+            .scan_progresses
+            .get(active_root)
+            .or(self.scan_progress.as_ref());
+
+        let matching_drive = self
+            .drives
+            .iter()
+            .find(|d| normalize_scan_path(&d.mount_point) == *active_root);
+        let target_bytes = matching_drive.map(|d| d.used_bytes).unwrap_or(0);
+        let scanned_bytes = prog.map(|p| p.scanned_bytes).unwrap_or(0);
+        let scanned_files = prog.map(|p| p.scanned_files).unwrap_or(0);
+        let elapsed_ms = prog.map(|p| p.elapsed_ms).unwrap_or(0);
+        let estimated_pct = (target_bytes > 0).then(|| {
+            ((scanned_bytes as f64 / target_bytes as f64) * 100.0).clamp(0.0, 99.0) as f32
+        });
+
+        Some(ActiveScanStatus {
+            label: active_root.display().to_string(),
+            scanned_bytes,
+            target_bytes,
+            scanned_files,
+            estimated_pct,
+            elapsed_ms,
+        })
+    }
+
+    fn sync_command_bar_scan_state(&mut self) {
+        self.command_bar.cached_drives = self.drive_cache.keys().cloned().collect();
+        self.command_bar.scanning_drives =
+            self.active_scans.iter().map(|(r, _)| r.clone()).collect();
+        self.command_bar.scan_status = self.compute_active_scan_status();
+    }
+
+    /// Poll active background channels (concurrent scan progress/completion, duplicates, file previews).
+    pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        if !self.active_scans.is_empty() {
+            let mut still_running = Vec::new();
+            let mut finished_handles = Vec::new();
+
+            for (root, handle) in self.active_scans.drain(..) {
+                if let Some(latest) = handle.drain_latest_progress() {
+                    self.scan_progresses.insert(root.clone(), latest.clone());
+                    if !self.all_drives_mode && self.scan_root.as_ref() == Some(&root) {
+                        self.scan_progress = Some(latest);
+                    }
+                }
+                if handle.is_finished() {
+                    finished_handles.push((root, handle));
+                } else {
+                    still_running.push((root, handle));
+                }
+            }
+            self.active_scans = still_running;
+
+            let mut any_all_drives_finished = false;
+            for (root, finished) in finished_handles {
+                match finished.join() {
+                    Ok(result) => {
+                        let files = result.progress.scanned_files;
+                        let dirs = result.progress.scanned_dirs;
+                        let bytes = result.progress.scanned_bytes;
+                        let cloud = result.skipped_cloud_files;
+                        let cancelled = result.cancelled;
+                        let root_path = result.tree.get(result.tree.root).map(|e| e.path.clone());
+                        let root_id = result.tree.root;
+
+                        let tree_arc = Arc::new(result.tree);
+                        self.scan_progresses
+                            .insert(root.clone(), result.progress.clone());
+                        self.drive_cache.insert(
+                            root.clone(),
+                            CachedDriveScan {
+                                tree: Arc::clone(&tree_arc),
+                                histograms: result.histograms.clone(),
+                                progress: result.progress.clone(),
+                                skipped_cloud_files: cloud,
+                                scanned_root: root.clone(),
+                                duplicates: None,
+                                duplicates_status: None,
+                            },
+                        );
+
+                        if self.all_drives_mode {
+                            any_all_drives_finished = true;
+                        } else if self.scan_root.as_ref() == Some(&root) || self.tree.is_none() {
                             self.histograms = result.histograms;
                             self.scan_progress = Some(result.progress);
-                            self.tree = Some(Arc::new(result.tree));
+                            self.tree = Some(tree_arc);
+                            self.treemap.invalidate_cache();
                             self.treemap.current_root = root_id;
                             self.treemap.selected = Some(root_id);
 
-                            if let Some(rp) = root_path.clone() {
-                                if self.selected_path.is_none() {
-                                    self.select_path_for_preview(Some(rp));
-                                }
+                            if let Some(rp) = root_path {
+                                self.preview_cache = None;
+                                self.select_path_for_preview(Some(rp));
                             }
 
+                            self.refresh_triage_report();
                             self.refresh_search();
                             self.start_duplicate_scan();
 
@@ -538,38 +1209,188 @@ impl TangoLensApp {
                             } else {
                                 "Scan complete"
                             };
+                            let cloud_note = if cloud > 0 {
+                                format!(" · {cloud} cloud placeholders skipped")
+                            } else {
+                                String::new()
+                            };
                             self.status_message = Some((
                                 format!(
-                                    "{verb}: {files} files, {dirs} folders ({})",
+                                    "{verb} ({}): {files} files, {dirs} folders ({}){cloud_note}",
+                                    root.display(),
                                     format_bytes(bytes)
                                 ),
                                 false,
                             ));
                         }
-                        Err(err) => {
-                            self.status_message = Some((format!("Scan failed: {err}"), true));
-                        }
+                    }
+                    Err(err) => {
+                        self.status_message =
+                            Some((format!("Scan failed ({}): {err}", root.display()), true));
                     }
                 }
-            } else {
+            }
+
+            if any_all_drives_finished && self.all_drives_mode {
+                let any_target_running = self
+                    .all_drives_targets
+                    .iter()
+                    .any(|t| self.active_scans.iter().any(|(r, _)| r == t));
+                if !any_target_running && !self.merging_all_drives {
+                    self.spawn_merge_all_drives(true);
+                }
+            }
+
+            self.sync_command_bar_scan_state();
+            if !self.active_scans.is_empty() {
+                if let Some(status) = &self.command_bar.scan_status {
+                    self.status_message = Some((status.format_summary(), false));
+                }
                 ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        if let Some(mrx) = &self.merge_rx {
+            match mrx.try_recv() {
+                Ok(payload) => {
+                    let drive_count = payload.source_trees.len();
+                    let total_files = payload.total_files;
+                    let total_dirs = payload.total_dirs;
+                    let total_bytes = payload.total_bytes;
+                    let total_cloud = payload.total_cloud;
+                    let start_dups = payload.start_dups;
+
+                    let cached_all = CachedAllDrives {
+                        source_trees: payload.source_trees,
+                        tree: Arc::clone(&payload.tree),
+                        histograms: payload.histograms.clone(),
+                        total_files,
+                        total_dirs,
+                        total_bytes,
+                        total_cloud,
+                        duplicates: None,
+                        duplicates_status: None,
+                    };
+                    self.all_drives_cache = Some(cached_all);
+                    self.merge_rx = None;
+                    self.merging_all_drives = false;
+
+                    if self.all_drives_mode {
+                        let root_id = payload.tree.root;
+                        let root_path = payload.tree.get(root_id).map(|e| e.path.clone());
+                        self.tree = Some(payload.tree);
+                        self.histograms = payload.histograms;
+                        self.treemap.invalidate_cache();
+                        self.treemap.current_root = root_id;
+                        self.treemap.selected = Some(root_id);
+
+                        if let Some(rp) = root_path {
+                            self.preview_cache = None;
+                            self.select_path_for_preview(Some(rp));
+                        }
+                        self.refresh_triage_report();
+                        self.refresh_search();
+                        self.restart_watcher_for_active_scope();
+
+                        if start_dups {
+                            self.start_duplicate_scan();
+                        }
+                        let cloud_note = if total_cloud > 0 {
+                            format!(" · {total_cloud} cloud placeholders skipped")
+                        } else {
+                            String::new()
+                        };
+                        self.status_message = Some((
+                            format!(
+                                "All Drives scan complete ({drive_count} drives): {total_files} files, {total_dirs} folders ({}){cloud_note}",
+                                format_bytes(total_bytes)
+                            ),
+                            false,
+                        ));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.merge_rx = None;
+                    self.merging_all_drives = false;
+                }
+            }
+        }
+
+        if let Some(prx) = &self.dup_progress_rx {
+            while let Ok(p) = prx.try_recv() {
+                self.duplicates_state.last_status = Some(p.format_status());
+                self.dup_progress = Some(p);
             }
         }
 
         if let Some(rx) = &self.dup_rx {
             match rx.try_recv() {
                 Ok(groups) => {
-                    self.duplicates = groups;
-                    self.duplicates_state.sync_with_groups(&self.duplicates);
+                    let grp_count = groups.len();
+                    let status_txt =
+                        format!("Duplicate scan complete: {grp_count} group(s) found.");
+                    let finished_key = self.dup_scan_key.take();
+                    let finished_weak = self.dup_scan_tree.take();
+
+                    // Persist duplicate results inside the originating drive / All Drives cache.
+                    if let (Some(key), Some(weak)) = (&finished_key, &finished_weak) {
+                        if let Some(src_arc) = weak.upgrade() {
+                            match key {
+                                DupCacheKey::Drive(root) => {
+                                    if let Some(entry) = self.drive_cache.get_mut(root) {
+                                        if Arc::ptr_eq(&entry.tree, &src_arc) {
+                                            entry.duplicates = Some(groups.clone());
+                                            entry.duplicates_status = Some(status_txt.clone());
+                                        }
+                                    }
+                                }
+                                DupCacheKey::AllDrives => {
+                                    if let Some(all_cache) = &mut self.all_drives_cache {
+                                        if Arc::ptr_eq(&all_cache.tree, &src_arc) {
+                                            all_cache.duplicates = Some(groups.clone());
+                                            all_cache.duplicates_status = Some(status_txt.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if finished_key.is_none() || finished_key == self.current_dup_cache_key() {
+                        self.duplicates = groups;
+                        self.duplicates_computed = true;
+                        self.duplicates_state.sync_with_groups(&self.duplicates);
+                        self.duplicates_state.last_status = Some(status_txt);
+                        self.refresh_triage_report();
+                    }
                     self.duplicates_scanning = false;
                     self.dup_rx = None;
+                    self.dup_progress_rx = None;
+                    self.dup_progress = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(100));
+                    ctx.request_repaint_after(Duration::from_millis(60));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.dup_scan_key = None;
+                    self.dup_scan_tree = None;
                     self.duplicates_scanning = false;
                     self.dup_rx = None;
+                    self.dup_progress_rx = None;
+                    self.dup_progress = None;
+                }
+            }
+        }
+
+        if self.command_bar.watch_enabled {
+            if let Some(w) = &self.watcher {
+                if w.is_dirty() {
+                    self.command_bar.watch_dirty = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(500));
                 }
             }
         }
@@ -588,16 +1409,71 @@ impl TangoLensApp {
                 }
             }
         }
+
+        if let Some(crx) = &self.compare_rx {
+            match crx.try_recv() {
+                Ok(Ok((plan, diff_count, identical_count, transfer_bytes, first_preview))) => {
+                    self.compare_rx = None;
+                    self.compare_scanning = false;
+                    self.diff_state.action_overrides.clear();
+                    self.diff_plan = Some(plan);
+                    self.status_message = Some((
+                        format!(
+                            "Compare ready: {diff_count} difference(s), {identical_count} identical · Transfer: {}",
+                            format_bytes(transfer_bytes)
+                        ),
+                        false,
+                    ));
+                    if let Some(preview_path) = first_preview {
+                        self.select_path_for_preview(Some(preview_path));
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.compare_rx = None;
+                    self.compare_scanning = false;
+                    self.status_message = Some((err, true));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.compare_rx = None;
+                    self.compare_scanning = false;
+                }
+            }
+        }
     }
 
     /// Select a filesystem path for the Inspector and trigger a non-blocking preview load.
+    ///
+    /// When `self.tree` already contains the selected directory, builds an exact
+    /// [`PreviewContent::DirectorySummary`] straight from the rolled-up arena in microseconds
+    /// instead of hitting `preview.rs`'s alphabetical entry cap.
     pub fn select_path_for_preview(&mut self, path: Option<PathBuf>) {
         self.selected_path = path.clone();
+        self.inspector_state.confirm_recycle_path = None;
         let Some(target) = path else {
             self.preview_cache = None;
             self.preview_rx = None;
+            self.synthesized_inspector_cache = None;
             return;
         };
+        let in_tree = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.find_by_path(&target).is_some());
+        if !in_tree {
+            let needs_synth = self
+                .synthesized_inspector_cache
+                .as_ref()
+                .is_none_or(|(p, _)| p != &target);
+            if needs_synth {
+                self.synthesized_inspector_cache =
+                    Some((target.clone(), synthesize_inspector_entry(&target)));
+            }
+        } else {
+            self.synthesized_inspector_cache = None;
+        }
 
         let force_hex = self.inspector_state.force_hex;
         if let Some((cached_path, cached_hex, _)) = &self.preview_cache {
@@ -608,6 +1484,26 @@ impl TangoLensApp {
         if let Some((pending_path, pending_hex, _)) = &self.preview_rx {
             if pending_path == &target && *pending_hex == force_hex {
                 return;
+            }
+        }
+
+        // Exact instant path from the already-scanned DiskTree for directories.
+        if let Some(tree) = &self.tree {
+            let lookup_id = tree.find_by_path(&target).or_else(|| {
+                let raw = target.to_string_lossy();
+                let trimmed = raw.trim_end_matches(['\\', '/']);
+                if !trimmed.is_empty() {
+                    tree.find_by_path(Path::new(trimmed))
+                } else {
+                    None
+                }
+            });
+            if let Some(node_id) = lookup_id {
+                if let Some(summary) = build_directory_summary_from_tree(tree, node_id) {
+                    self.preview_rx = None;
+                    self.preview_cache = Some((target, force_hex, summary));
+                    return;
+                }
             }
         }
 
@@ -674,6 +1570,14 @@ impl TangoLensApp {
     }
 
     fn refresh_active_scan(&mut self) {
+        self.command_bar.watch_dirty = false;
+        if let Some(w) = &self.watcher {
+            w.clear_dirty();
+        }
+        if self.all_drives_mode {
+            self.start_scan_all_drives(true);
+            return;
+        }
         let target = self
             .scan_root
             .clone()
@@ -693,6 +1597,7 @@ impl TangoLensApp {
             ctrl_3,
             ctrl_4,
             ctrl_5,
+            ctrl_6,
             ctrl_d,
             ctrl_t,
             ctrl_w,
@@ -708,6 +1613,7 @@ impl TangoLensApp {
                 cmd && i.key_pressed(egui::Key::Num3),
                 cmd && i.key_pressed(egui::Key::Num4),
                 cmd && i.key_pressed(egui::Key::Num5),
+                cmd && i.key_pressed(egui::Key::Num6),
                 cmd && i.key_pressed(egui::Key::D),
                 cmd && i.key_pressed(egui::Key::T) && !i.modifiers.shift,
                 cmd && i.key_pressed(egui::Key::W),
@@ -730,6 +1636,8 @@ impl TangoLensApp {
             self.switch_view_mode(AppViewMode::Duplicates);
         } else if ctrl_5 {
             self.switch_view_mode(AppViewMode::CompareDiff);
+        } else if ctrl_6 {
+            self.switch_view_mode(AppViewMode::Cleanup);
         }
         if alt_t {
             self.theme_mode = match self.theme_mode {
@@ -779,8 +1687,9 @@ impl TangoLensApp {
         }
         self.view_mode = next;
         if next == AppViewMode::Duplicates
-            && self.duplicates.is_empty()
+            && !self.duplicates_computed
             && !self.duplicates_scanning
+            && self.tree.is_some()
         {
             self.start_duplicate_scan();
         } else if next == AppViewMode::CompareDiff {
@@ -791,6 +1700,17 @@ impl TangoLensApp {
                 self.diff_state.right_root = self.explorer.right.current_path();
             }
             if self.diff_plan.is_none()
+                && !self.compare_scanning
+                && (!self.active_scans.is_empty() || self.merging_all_drives)
+                && self.tree.is_none()
+            {
+                self.status_message = Some((
+                    "Scan in progress — wait for scan to finish or click Compare manually."
+                        .to_string(),
+                    false,
+                ));
+            } else if self.diff_plan.is_none()
+                && !self.compare_scanning
                 && self.diff_state.left_root.is_dir()
                 && self.diff_state.right_root.is_dir()
             {
@@ -799,13 +1719,16 @@ impl TangoLensApp {
         }
     }
 
-    /// Compare `diff_state.left_root` and `diff_state.right_root` using [`compare_directories`].
+    /// Compare `diff_state.left_root` and `diff_state.right_root` asynchronously off the UI thread.
     pub fn run_directory_compare(&mut self) {
         if self.diff_state.left_root.as_os_str().is_empty() {
             self.diff_state.left_root = self.explorer.left.current_path();
         }
         if self.diff_state.right_root.as_os_str().is_empty() {
             self.diff_state.right_root = self.explorer.right.current_path();
+        }
+        if self.compare_scanning {
+            return;
         }
 
         let left_root = normalize_scan_path(&self.diff_state.left_root);
@@ -823,72 +1746,95 @@ impl TangoLensApp {
             .as_ref()
             .filter(|t| tree_contains_dir(t, &right_root))
             .cloned();
+        let dry_run = self.diff_state.dry_run;
 
-        let left_tree = match left_in_tree {
-            Some(t) => t,
-            None => match scan_directory_sync(&left_root, ScanOptions::default()) {
-                Ok(res) => Arc::new(res.tree),
-                Err(err) => {
-                    self.status_message = Some((
-                        format!("Compare left scan failed ({}): {err}", left_root.display()),
-                        true,
-                    ));
-                    return;
+        // Fast O(1) synchronous path only when both directories are already in RAM;
+        // otherwise never block the GUI thread — scan in a background worker thread.
+        if let Some(ref left_tree) = left_in_tree {
+            let right_opt = if right_root == left_root {
+                Some(Arc::clone(left_tree))
+            } else {
+                right_in_tree.clone()
+            };
+            if let Some(right_tree) = right_opt {
+                let (plan, diff_count, identical_count, transfer_bytes, first_preview) =
+                    compute_compare_outcome(
+                        left_tree,
+                        &left_root,
+                        &right_tree,
+                        &right_root,
+                        dry_run,
+                    );
+                self.diff_state.action_overrides.clear();
+                self.diff_plan = Some(plan);
+                self.status_message = Some((
+                    format!(
+                        "Compare ready: {diff_count} difference(s), {identical_count} identical · Transfer: {}",
+                        format_bytes(transfer_bytes)
+                    ),
+                    false,
+                ));
+                if let Some(preview_path) = first_preview {
+                    self.select_path_for_preview(Some(preview_path));
                 }
-            },
-        };
-
-        let right_tree = if right_root == left_root {
-            Arc::clone(&left_tree)
-        } else {
-            match right_in_tree {
-                Some(t) => t,
-                None => match scan_directory_sync(&right_root, ScanOptions::default()) {
-                    Ok(res) => Arc::new(res.tree),
-                    Err(err) => {
-                        self.status_message = Some((
-                            format!(
-                                "Compare right scan failed ({}): {err}",
-                                right_root.display()
-                            ),
-                            true,
-                        ));
-                        return;
-                    }
-                },
+                return;
             }
-        };
+        }
 
-        let summary = compare_directories(&left_tree, &left_root, &right_tree, &right_root);
-        let diff_count = summary.difference_count();
-        let identical_count = summary.identical_count;
-        let transfer_bytes = summary.total_sync_transfer_bytes;
-        let plan = summary.to_sync_plan(self.diff_state.dry_run);
-
-        let first_preview = plan
-            .entries
-            .iter()
-            .find(|e| e.status != crate::types::DiffStatus::Identical)
-            .or_else(|| plan.entries.first())
-            .and_then(|e| {
-                e.left
-                    .as_ref()
-                    .map(|m| m.full_path.clone())
-                    .or_else(|| e.right.as_ref().map(|m| m.full_path.clone()))
+        let (tx, rx) = mpsc::channel();
+        let worker_left_tree = left_in_tree;
+        let worker_right_tree = right_in_tree;
+        let spawned = std::thread::Builder::new()
+            .name("tangolens-compare".to_string())
+            .spawn(move || {
+                let outcome = (|| -> CompareWorkerResult {
+                    let left_tree = match worker_left_tree {
+                        Some(t) => t,
+                        None => match scan_directory_sync(&left_root, ScanOptions::default()) {
+                            Ok(res) => Arc::new(res.tree),
+                            Err(err) => {
+                                return Err(format!(
+                                    "Compare left scan failed ({}): {err}",
+                                    left_root.display()
+                                ));
+                            }
+                        },
+                    };
+                    let right_tree = if right_root == left_root {
+                        Arc::clone(&left_tree)
+                    } else {
+                        match worker_right_tree {
+                            Some(t) => t,
+                            None => {
+                                match scan_directory_sync(&right_root, ScanOptions::default()) {
+                                    Ok(res) => Arc::new(res.tree),
+                                    Err(err) => {
+                                        return Err(format!(
+                                            "Compare right scan failed ({}): {err}",
+                                            right_root.display()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    Ok(compute_compare_outcome(
+                        &left_tree,
+                        &left_root,
+                        &right_tree,
+                        &right_root,
+                        dry_run,
+                    ))
+                })();
+                let _ = tx.send(outcome);
             });
 
-        self.diff_state.action_overrides.clear();
-        self.diff_plan = Some(plan);
-        self.status_message = Some((
-            format!(
-                "Compare ready: {diff_count} difference(s), {identical_count} identical · Transfer: {}",
-                format_bytes(transfer_bytes)
-            ),
-            false,
-        ));
-
-        if let Some(preview_path) = first_preview {
-            self.select_path_for_preview(Some(preview_path));
+        if spawned.is_ok() {
+            self.compare_rx = Some(rx);
+            self.compare_scanning = true;
+            self.status_message = Some(("Comparing folders in background...".to_string(), false));
+        } else {
+            self.status_message = Some(("Failed to spawn compare worker.".to_string(), true));
         }
     }
 
@@ -899,7 +1845,13 @@ impl TangoLensApp {
                     self.switch_view_mode(mode);
                 }
                 CommandAction::SelectDrive(mount_point) => {
-                    self.start_scan(mount_point);
+                    self.select_or_scan_drive(mount_point);
+                    if self.view_mode == AppViewMode::Search {
+                        self.view_mode = self.last_non_search_view;
+                    }
+                }
+                CommandAction::ScanAllDrives => {
+                    self.start_scan_all_drives(false);
                     if self.view_mode == AppViewMode::Search {
                         self.view_mode = self.last_non_search_view;
                     }
@@ -927,6 +1879,9 @@ impl TangoLensApp {
                 }
                 CommandAction::ToggleTheme => {
                     // `render_command_bar` already flipped `self.theme_mode`.
+                }
+                CommandAction::ToggleWatch => {
+                    self.restart_watcher_for_active_scope();
                 }
                 CommandAction::RefreshScan => {
                     self.drives = discover_drives();
@@ -1068,7 +2023,7 @@ impl TangoLensApp {
     }
 
     fn handle_treemap_action(&mut self, action: TreemapAction) {
-        let Some(tree) = &self.tree else {
+        let Some(tree) = self.tree.clone() else {
             return;
         };
         match action {
@@ -1088,6 +2043,97 @@ impl TangoLensApp {
                             .navigate_to(path.clone());
                     }
                     self.select_path_for_preview(Some(path));
+                }
+            }
+            TreemapAction::RecycleNode(node_id) => {
+                if let Some(entry) = tree.get(node_id) {
+                    let target = entry.path.clone();
+                    self.recycle_single_path(&target);
+                }
+            }
+        }
+    }
+
+    fn recycle_single_path(&mut self, target: &Path) {
+        if is_protected_system_path(target) {
+            self.status_message = Some((
+                format!("Blocked: '{}' is a protected OS path.", target.display()),
+                true,
+            ));
+            return;
+        }
+        let targets = [target.to_path_buf()];
+        match recycle_items(&targets) {
+            Ok(()) => {
+                self.status_message = Some((
+                    format!("Moved '{}' to Recycle Bin.", target.display()),
+                    false,
+                ));
+                if self.selected_path.as_deref() == Some(target) {
+                    self.select_path_for_preview(None);
+                }
+                self.refresh_active_scan();
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Recycle failed: {err}"), true));
+            }
+        }
+    }
+
+    fn handle_cleanup_action(&mut self, action: CleanupAction) {
+        match action {
+            CleanupAction::None => {}
+            CleanupAction::SelectPath(path) => {
+                self.select_path_for_preview(Some(path));
+            }
+            CleanupAction::OpenDuplicatesView => {
+                self.switch_view_mode(AppViewMode::Duplicates);
+            }
+            CleanupAction::MoveSelectedToRecycleBin(paths) => {
+                let safe_targets: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|p| !is_protected_system_path(p))
+                    .collect();
+                if safe_targets.is_empty() {
+                    self.cleanup_state.last_status =
+                        Some("No eligible non-protected items selected.".to_string());
+                    return;
+                }
+                let report = safe_trash_paths(&safe_targets);
+                let trashed_count = report.trashed.len();
+                let failed_count = report.failed.len();
+                self.cleanup_state.confirm_pending = false;
+                if !report.trashed.is_empty() {
+                    for p in &report.trashed {
+                        self.cleanup_state.selected_paths.remove(p);
+                    }
+                    self.triage_report
+                        .items
+                        .retain(|item| !report.trashed.contains(&item.path));
+                }
+                if failed_count > 0 {
+                    let first_err = report
+                        .failed
+                        .first()
+                        .map(|(_, e)| e.as_str())
+                        .unwrap_or("unknown error");
+                    self.cleanup_state.last_status = Some(format!(
+                        "Moved {trashed_count} item(s), failed {failed_count}: {first_err}"
+                    ));
+                    self.status_message = Some((
+                        format!("Cleanup partial: {trashed_count} moved, {failed_count} failed"),
+                        true,
+                    ));
+                } else {
+                    self.cleanup_state.last_status =
+                        Some(format!("Moved {trashed_count} item(s) to OS Recycle Bin."));
+                    self.status_message = Some((
+                        format!("Cleanup moved {trashed_count} item(s) to Recycle Bin."),
+                        false,
+                    ));
+                }
+                if trashed_count > 0 {
+                    self.refresh_active_scan();
                 }
             }
         }
@@ -1191,6 +2237,9 @@ impl TangoLensApp {
                     }
                 }
             }
+            InspectorAction::RecyclePath(path) => {
+                self.recycle_single_path(&path);
+            }
         }
     }
 
@@ -1279,8 +2328,10 @@ impl TangoLensApp {
                     }
                 }
             }
-            if let Some(entry) = synthesize_inspector_entry(path) {
-                return Some(entry);
+            if let Some((cached_p, cached_entry)) = &self.synthesized_inspector_cache {
+                if cached_p == path {
+                    return cached_entry.clone();
+                }
             }
         }
         let tree = self.tree.as_ref()?;
@@ -1298,6 +2349,7 @@ impl TangoLensApp {
 
     fn render_drives_overview(&mut self, ui: &mut egui::Ui, theme: &TangoTheme) {
         let mut chosen_scan: Option<PathBuf> = None;
+        let mut scan_all = false;
 
         egui::Frame::none()
             .fill(theme.bg_panel)
@@ -1327,6 +2379,24 @@ impl TangoLensApp {
                                 chosen_scan = Some(cwd);
                             }
                         }
+                        if !self.drives.is_empty() {
+                            let all_btn = egui::Button::new(
+                                egui::RichText::new("Scan All Drives")
+                                    .color(theme.text_on_accent)
+                                    .strong(),
+                            )
+                            .fill(theme.accent)
+                            .stroke(egui::Stroke::NONE);
+                            if ui
+                                .add(all_btn)
+                                .on_hover_text(
+                                    "Scan all mounted drives concurrently into a combined treemap view",
+                                )
+                                .clicked()
+                            {
+                                scan_all = true;
+                            }
+                        }
                     });
                 });
 
@@ -1336,10 +2406,8 @@ impl TangoLensApp {
 
                 if self.drives.is_empty() {
                     ui.label(
-                        egui::RichText::new(
-                            "No mounted drives discovered. Click 'Scan Working Folder' to begin.",
-                        )
-                        .color(theme.text_muted),
+                        egui::RichText::new("No mounted drives discovered. Click 'Scan Working Folder' to begin.")
+                            .color(theme.text_muted),
                     );
                 } else {
                     ui.horizontal_wrapped(|ui| {
@@ -1429,7 +2497,10 @@ impl TangoLensApp {
                 }
             });
 
-        if let Some(root) = chosen_scan {
+        if scan_all {
+            self.start_scan_all_drives(false);
+            self.switch_view_mode(AppViewMode::SplitExplorerTreemap);
+        } else if let Some(root) = chosen_scan {
             self.start_scan(root);
             self.switch_view_mode(AppViewMode::SplitExplorerTreemap);
         }
@@ -1682,10 +2753,22 @@ impl TangoLensApp {
 
                         if self.duplicates_scanning {
                             ui.separator();
+                            let dup_txt = self
+                                .dup_progress
+                                .as_ref()
+                                .map(DuplicateProgress::format_status)
+                                .unwrap_or_else(|| "Hashing duplicates: Stage 1/3 · 0%".to_string());
                             ui.label(
-                                egui::RichText::new("Hashing duplicates...")
+                                egui::RichText::new(dup_txt)
                                     .small()
                                     .color(theme.accent),
+                            );
+                        } else if self.command_bar.watch_enabled && self.command_bar.watch_dirty {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Changes detected — click Refresh")
+                                    .small()
+                                    .color(theme.space_warn),
                             );
                         } else if !self.duplicates.is_empty() {
                             ui.separator();
@@ -1705,6 +2788,109 @@ impl TangoLensApp {
 }
 
 impl TangoLensApp {
+    fn render_scan_progress_panel(&self, ui: &mut egui::Ui, theme: &TangoTheme) {
+        ui.centered_and_justified(|ui| {
+            ui.vertical_centered(|ui| {
+                if self.merging_all_drives {
+                    ui.label(
+                        egui::RichText::new("Merging All Drives tree in background...")
+                            .size(14.5)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "UI remains fully responsive while building the combined treemap.",
+                        )
+                        .small()
+                        .color(theme.text_secondary),
+                    );
+                    return;
+                }
+
+                let label = self
+                    .command_bar
+                    .scan_status
+                    .as_ref()
+                    .map(ActiveScanStatus::format_summary)
+                    .unwrap_or_else(|| "Scanning directory tree...".to_string());
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(14.0)
+                        .color(theme.text_secondary),
+                );
+                if let Some(pct) = self
+                    .command_bar
+                    .scan_status
+                    .as_ref()
+                    .and_then(|s| s.estimated_pct)
+                {
+                    ui.add_space(8.0);
+                    let bar = egui::ProgressBar::new((pct / 100.0).clamp(0.0, 0.99))
+                        .desired_width(340.0)
+                        .show_percentage();
+                    ui.add(bar);
+                }
+
+                if self.all_drives_mode && !self.all_drives_targets.is_empty() {
+                    ui.add_space(12.0);
+                    egui::Frame::none()
+                        .fill(theme.bg_panel)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            for target in &self.all_drives_targets {
+                                let is_running = self.active_scans.iter().any(|(r, _)| r == target);
+                                let cached = self.drive_cache.get(target);
+                                let prog = self.scan_progresses.get(target);
+                                let detail = if let (Some(c), false) = (cached, is_running) {
+                                    format!(
+                                        "Done · {} files · {}",
+                                        c.progress.scanned_files,
+                                        format_bytes(c.progress.scanned_bytes)
+                                    )
+                                } else if is_running {
+                                    let p = prog.cloned().unwrap_or_default();
+                                    format!(
+                                        "Scanning · {} files · {}",
+                                        p.scanned_files,
+                                        format_bytes(p.scanned_bytes)
+                                    )
+                                } else {
+                                    "Queued".to_string()
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(target.display().to_string())
+                                            .strong()
+                                            .color(theme.text_primary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let color = if cached.is_some() && !is_running {
+                                                theme.space_ok
+                                            } else if is_running {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(detail).small().color(color),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                }
+            });
+        });
+    }
+
     fn render_side_inspector(
         &mut self,
         ctx: &egui::Context,
@@ -1743,11 +2929,23 @@ impl TangoLensApp {
             self.applied_theme = Some(self.theme_mode);
         }
 
+        // Detect Windows multi-monitor DPI scale changes and invalidate layout caches so text/rects stay crisp.
+        let current_ppp = ctx.pixels_per_point();
+        if self.last_pixels_per_point == 0.0 {
+            self.last_pixels_per_point = current_ppp;
+        } else if (current_ppp - self.last_pixels_per_point).abs() > 0.001 {
+            self.last_pixels_per_point = current_ppp;
+            self.treemap.invalidate_cache();
+            apply_theme(ctx, self.theme_mode);
+            ctx.request_repaint();
+        }
+
         self.poll_background_tasks(ctx);
         self.handle_global_shortcuts(ctx);
 
         let theme = TangoTheme::for_mode(self.theme_mode);
 
+        let scanning_now = self.is_scanning_any();
         egui::TopBottomPanel::top("tangolens_command_bar")
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
@@ -1758,7 +2956,7 @@ impl TangoLensApp {
                     &mut self.theme_mode,
                     &mut self.command_bar,
                     self.scan_progress.as_ref(),
-                    self.active_scan.is_some(),
+                    scanning_now,
                 );
                 self.handle_command_actions(actions);
             });
@@ -1775,7 +2973,7 @@ impl TangoLensApp {
 
         match self.view_mode {
             AppViewMode::DualExplorer => {
-                if self.tree.is_none() && self.active_scan.is_none() {
+                if self.tree.is_none() {
                     egui::CentralPanel::default()
                         .frame(
                             egui::Frame::none()
@@ -1783,7 +2981,11 @@ impl TangoLensApp {
                                 .inner_margin(egui::Margin::same(12.0)),
                         )
                         .show(ctx, |ui| {
-                            self.render_drives_overview(ui, &theme);
+                            if self.is_scanning_any() {
+                                self.render_scan_progress_panel(ui, &theme);
+                            } else {
+                                self.render_drives_overview(ui, &theme);
+                            }
                         });
                 } else {
                     egui::TopBottomPanel::bottom("dual_inspector_panel")
@@ -1828,7 +3030,7 @@ impl TangoLensApp {
                 }
             }
             AppViewMode::SplitExplorerTreemap => {
-                if self.tree.is_none() && self.active_scan.is_none() {
+                if self.tree.is_none() && self.active_scans.is_empty() && !self.merging_all_drives {
                     egui::CentralPanel::default()
                         .frame(
                             egui::Frame::none()
@@ -1893,12 +3095,7 @@ impl TangoLensApp {
                                 let act = render_treemap_view(ui, &theme, &tree, &mut self.treemap);
                                 self.handle_treemap_action(act);
                             } else {
-                                ui.centered_and_justified(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Scanning directory tree...")
-                                            .color(theme.text_secondary),
-                                    );
-                                });
+                                self.render_scan_progress_panel(ui, &theme);
                             }
                         });
                 }
@@ -1916,6 +3113,8 @@ impl TangoLensApp {
                         if let Some(tree) = self.tree.clone() {
                             let act = render_treemap_view(ui, &theme, &tree, &mut self.treemap);
                             self.handle_treemap_action(act);
+                        } else if self.is_scanning_any() {
+                            self.render_scan_progress_panel(ui, &theme);
                         } else {
                             self.render_drives_overview(ui, &theme);
                         }
@@ -1931,16 +3130,41 @@ impl TangoLensApp {
                             .inner_margin(egui::Margin::same(8.0)),
                     )
                     .show(ctx, |ui| {
-                        let tree_ref = self.tree.as_deref();
-                        let dups = self.duplicates.clone();
-                        let act = render_duplicates_view(
+                        if self.tree.is_none() && self.is_scanning_any() {
+                            self.render_scan_progress_panel(ui, &theme);
+                        } else {
+                            let tree_ref = self.tree.as_deref();
+                            let dups = self.duplicates.clone();
+                            let act = render_duplicates_view(
+                                ui,
+                                &theme,
+                                &dups,
+                                tree_ref,
+                                &mut self.duplicates_state,
+                            );
+                            self.handle_duplicates_action(act);
+                        }
+                    });
+            }
+            AppViewMode::Cleanup => {
+                self.render_side_inspector(ctx, &theme, "cleanup_inspector_panel", 380.0, 260.0);
+
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(theme.bg_canvas)
+                            .inner_margin(egui::Margin::same(8.0)),
+                    )
+                    .show(ctx, |ui| {
+                        let scanning = self.is_scanning_any() || self.duplicates_scanning;
+                        let act = render_cleanup_view(
                             ui,
                             &theme,
-                            &dups,
-                            tree_ref,
-                            &mut self.duplicates_state,
+                            &self.triage_report,
+                            scanning,
+                            &mut self.cleanup_state,
                         );
-                        self.handle_duplicates_action(act);
+                        self.handle_cleanup_action(act);
                     });
             }
             AppViewMode::Search => {
@@ -1985,6 +3209,40 @@ impl eframe::App for TangoLensApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.render_ui(ctx);
     }
+}
+
+fn compute_compare_outcome(
+    left_tree: &DiskTree,
+    left_root: &Path,
+    right_tree: &DiskTree,
+    right_root: &Path,
+    dry_run: bool,
+) -> (FolderSyncPlan, usize, usize, u64, Option<PathBuf>) {
+    let summary = compare_directories(left_tree, left_root, right_tree, right_root);
+    let diff_count = summary.difference_count();
+    let identical_count = summary.identical_count;
+    let transfer_bytes = summary.total_sync_transfer_bytes;
+    let plan = summary.to_sync_plan(dry_run);
+
+    let first_preview = plan
+        .entries
+        .iter()
+        .find(|e| e.status != crate::types::DiffStatus::Identical)
+        .or_else(|| plan.entries.first())
+        .and_then(|e| {
+            e.left
+                .as_ref()
+                .map(|m| m.full_path.clone())
+                .or_else(|| e.right.as_ref().map(|m| m.full_path.clone()))
+        });
+
+    (
+        plan,
+        diff_count,
+        identical_count,
+        transfer_bytes,
+        first_preview,
+    )
 }
 
 fn tree_contains_dir(tree: &DiskTree, dir_path: &Path) -> bool {
@@ -2108,6 +3366,12 @@ fn execute_sync_plan_actions(plan: &FolderSyncPlan) -> (usize, Option<String>) {
 }
 
 fn load_preview_with_hex(path: &Path, force_hex: bool) -> PreviewContent {
+    if is_cloud_placeholder_path(path) {
+        return PreviewContent::Error(format!(
+            "Cloud-only placeholder '{}' (0 bytes on local disk) — preview skipped to avoid downloading.",
+            path.display()
+        ));
+    }
     if force_hex {
         if let Ok(meta) = fs::metadata(path) {
             if !meta.is_dir() {
@@ -2274,5 +3538,254 @@ mod tests {
         let _ = ctx.run(raw, |ctx| {
             app.render_ui(ctx);
         });
+    }
+
+    #[test]
+    fn select_path_for_preview_uses_exact_disk_tree_summary() {
+        let tmp = TempDirGuard::new("exact_inspector");
+        let root = tmp.path.clone();
+        let big = root.join("OneDrive");
+        let small = root.join(".android");
+        fs::create_dir_all(&big).unwrap();
+        fs::create_dir_all(&small).unwrap();
+
+        let mut tree = DiskTree::new(root.clone());
+        tree.insert_node(FileEntry {
+            id: NodeId(0),
+            name: ".android".to_string(),
+            path: small,
+            parent: Some(tree.root),
+            is_dir: true,
+            size_bytes: 500,
+            allocated_bytes: 4096,
+            modified_unix: 0,
+            extension: String::new(),
+            category: FileCategory::Other,
+            children: Vec::new(),
+            file_count: 1,
+            dir_count: 0,
+        });
+        tree.insert_node(FileEntry {
+            id: NodeId(0),
+            name: "OneDrive".to_string(),
+            path: big,
+            parent: Some(tree.root),
+            is_dir: true,
+            size_bytes: 900_000,
+            allocated_bytes: 901_120,
+            modified_unix: 0,
+            extension: String::new(),
+            category: FileCategory::Other,
+            children: Vec::new(),
+            file_count: 12,
+            dir_count: 2,
+        });
+        if let Some(root_node) = tree.get_mut(tree.root) {
+            root_node.size_bytes = 900_500;
+            root_node.allocated_bytes = 905_216;
+            root_node.file_count = 13;
+            root_node.dir_count = 2;
+        }
+
+        let mut app = TangoLensApp::new(None);
+        app.tree = Some(Arc::new(tree));
+        app.select_path_for_preview(Some(root));
+
+        // Must be populated synchronously from DiskTree with exact totals (no async preview_rx).
+        assert!(app.preview_rx.is_none());
+        match app.active_preview() {
+            Some(PreviewContent::DirectorySummary {
+                total_bytes,
+                file_count,
+                top_children,
+                ..
+            }) => {
+                assert_eq!(*total_bytes, 900_500);
+                assert_eq!(*file_count, 13);
+                assert_eq!(top_children[0], ("OneDrive".to_string(), 900_000, true));
+                assert_eq!(top_children[1], (".android".to_string(), 500, true));
+            }
+            other => panic!("expected exact DirectorySummary from tree, got {other:?}"),
+        }
+    }
+
+    fn make_cached_drive(
+        root: &Path,
+        file_name: &str,
+        size: u64,
+        dups: Option<Vec<DuplicateGroup>>,
+    ) -> CachedDriveScan {
+        let mut tree = DiskTree::new(root.to_path_buf());
+        tree.insert_node(FileEntry {
+            id: NodeId(0),
+            name: file_name.to_string(),
+            path: root.join(file_name),
+            parent: Some(tree.root),
+            is_dir: false,
+            size_bytes: size,
+            allocated_bytes: size,
+            modified_unix: 0,
+            extension: "rs".to_string(),
+            category: FileCategory::Code,
+            children: Vec::new(),
+            file_count: 1,
+            dir_count: 0,
+        });
+        if let Some(r) = tree.get_mut(tree.root) {
+            r.size_bytes = size;
+            r.allocated_bytes = size;
+            r.file_count = 1;
+            r.category = FileCategory::Code;
+        }
+        tree.precomputed_rollups = true;
+        CachedDriveScan {
+            tree: Arc::new(tree),
+            histograms: ScanHistograms::default(),
+            progress: ScanProgress {
+                scanned_files: 1,
+                scanned_dirs: 1,
+                scanned_bytes: size,
+                current_path: Some(root.to_path_buf()),
+                elapsed_ms: 1,
+                is_complete: true,
+                errors: 0,
+            },
+            skipped_cloud_files: 0,
+            scanned_root: root.to_path_buf(),
+            duplicates: dups,
+            duplicates_status: Some("Cached dup status".to_string()),
+        }
+    }
+
+    #[test]
+    fn cached_drive_and_view_switching_never_rescans_or_rehashes() {
+        let tmp = TempDirGuard::new("cache_switch");
+        let root_a = normalize_scan_path(&tmp.path.join("drive_a"));
+        let root_b = normalize_scan_path(&tmp.path.join("drive_b"));
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let group_b = DuplicateGroup {
+            size_bytes: 2048,
+            hash_hex: "deadbeef".to_string(),
+            paths: vec![root_b.join("a.bin"), root_b.join("b.bin")],
+            wasted_bytes: 2048,
+        };
+
+        let mut app = TangoLensApp::new(None);
+        // Drive A has 0 duplicates (cached as Some(vec![])).
+        app.drive_cache.insert(
+            root_a.clone(),
+            make_cached_drive(&root_a, "alpha.rs", 1024, Some(vec![])),
+        );
+        // Drive B has 1 duplicate group.
+        app.drive_cache.insert(
+            root_b.clone(),
+            make_cached_drive(&root_b, "beta.rs", 2048, Some(vec![group_b.clone()])),
+        );
+
+        let start = std::time::Instant::now();
+        app.select_or_scan_drive(root_a.clone());
+        assert!(
+            app.active_scans.is_empty(),
+            "must not re-scan cached drive A"
+        );
+        assert!(
+            !app.duplicates_scanning && app.dup_rx.is_none(),
+            "must not re-hash cached drive A"
+        );
+        assert!(app.duplicates_computed);
+        assert!(app.duplicates.is_empty());
+
+        // Switching to Duplicates view on a 0-duplicate cached drive MUST NOT restart hashing.
+        app.switch_view_mode(AppViewMode::Duplicates);
+        assert!(
+            !app.duplicates_scanning && app.dup_rx.is_none(),
+            "must not re-hash 0-dup cached drive"
+        );
+
+        app.select_or_scan_drive(root_b.clone());
+        assert!(
+            app.active_scans.is_empty(),
+            "must not re-scan cached drive B"
+        );
+        assert!(
+            !app.duplicates_scanning && app.dup_rx.is_none(),
+            "must not re-hash cached drive B"
+        );
+        assert_eq!(app.duplicates, vec![group_b]);
+
+        // Round-trip across all view modes stays instant with zero background scans/hashes.
+        for mode in [
+            AppViewMode::DualExplorer,
+            AppViewMode::SplitExplorerTreemap,
+            AppViewMode::TreemapFocus,
+            AppViewMode::Duplicates,
+        ] {
+            app.switch_view_mode(mode);
+            assert!(app.active_scans.is_empty());
+            assert!(!app.duplicates_scanning);
+        }
+        assert!(
+            start.elapsed().as_millis() < 16 || cfg!(debug_assertions),
+            "switch elapsed {:?}",
+            start.elapsed()
+        );
+
+        // Verify background merge + All Drives cache reuse.
+        app.all_drives_mode = true;
+        app.all_drives_targets = vec![root_a.clone(), root_b.clone()];
+        app.spawn_merge_all_drives(false);
+        assert!(app.merging_all_drives);
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while app.merging_all_drives && std::time::Instant::now() < deadline {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.merging_all_drives);
+        assert!(app.all_drives_cache.is_some());
+        assert_eq!(
+            app.tree
+                .as_ref()
+                .unwrap()
+                .get(NodeId(0))
+                .unwrap()
+                .size_bytes,
+            3072
+        );
+
+        // Switching to Drive A and back to cached All Drives stays instant with zero merge.
+        let cached_all = app.all_drives_cache.clone().unwrap();
+        assert!(cached_all.matches_current(&app.all_drives_targets, &app.drive_cache));
+        app.select_or_scan_drive(root_a);
+        app.all_drives_mode = true;
+        app.activate_cached_all_drives(cached_all);
+        assert!(!app.merging_all_drives);
+        assert!(app.active_scans.is_empty());
+        assert!(!app.duplicates_scanning);
+    }
+
+    #[test]
+    fn clicking_actively_scanning_drive_does_not_restart_scan() {
+        let tmp = TempDirGuard::new("active_focus");
+        let dir = normalize_scan_path(&tmp.path.join("slow"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file.txt"), b"abc").unwrap();
+
+        let mut app = TangoLensApp::new(None);
+        app.start_scan(dir.clone());
+        assert_eq!(app.active_scans.len(), 1);
+        let token_before = app.active_scans[0].1.cancel_token.clone();
+
+        // Clicking the same actively scanning drive focuses it without cancelling the scan token.
+        app.select_or_scan_drive(dir.clone());
+        assert_eq!(app.active_scans.len(), 1);
+        assert!(
+            !token_before.is_cancelled(),
+            "ongoing scan must not be cancelled/restarted when focused"
+        );
+
+        app.cancel_scan();
     }
 }

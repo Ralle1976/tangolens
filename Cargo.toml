@@ -1,12 +1,9 @@
 [package]
 name = "tangolens"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 description = "Zero-install portable Windows dual-pane file explorer and real-time squarified disk treemap visualizer"
 license = "MIT"
-repository = "https://github.com/Ralle1976/tangolens"
-keywords = ["file-explorer", "treemap", "duplicates", "blake3", "windows"]
-categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 eframe = "0.29"

@@ -595,7 +595,7 @@ impl BookmarksStore {
         let (entries_val, explicit_next_id) = match value {
             JsonValue::Object(mut map) => {
                 let next_id = match map.remove("next_id") {
-                    Some(v) => Some(v.into_u64("next_id")?),
+                    Some(v) => Some(v.as_u64("next_id")?),
                     None => None,
                 };
                 let entries = map
@@ -630,24 +630,24 @@ impl BookmarksStore {
             let id = obj
                 .remove("id")
                 .ok_or_else(|| format!("Bookmark entry {idx} missing 'id'"))?
-                .into_u64("id")?;
+                .as_u64("id")?;
             let label = obj
                 .remove("label")
                 .ok_or_else(|| format!("Bookmark entry {idx} missing 'label'"))?
-                .into_string("label")?;
+                .as_string("label")?;
             let path_str = obj
                 .remove("path")
                 .ok_or_else(|| format!("Bookmark entry {idx} missing 'path'"))?
-                .into_string("path")?;
+                .as_string("path")?;
             let kind_str = obj
                 .remove("kind")
                 .ok_or_else(|| format!("Bookmark entry {idx} missing 'kind'"))?
-                .into_string("kind")?;
+                .as_string("kind")?;
             let kind = bookmark_kind_from_str(&kind_str)?;
             let pinned = obj
                 .remove("pinned")
                 .ok_or_else(|| format!("Bookmark entry {idx} missing 'pinned'"))?
-                .into_bool("pinned")?;
+                .as_bool("pinned")?;
 
             entries.push(BookmarkEntry {
                 id,
@@ -738,8 +738,9 @@ enum JsonValue {
     Object(BTreeMap<String, JsonValue>),
 }
 
+#[allow(clippy::wrong_self_convention)]
 impl JsonValue {
-    fn into_u64(self, field: &str) -> Result<u64, String> {
+    fn as_u64(self, field: &str) -> Result<u64, String> {
         match self {
             JsonValue::Number(raw) => raw
                 .parse::<u64>()
@@ -748,14 +749,14 @@ impl JsonValue {
         }
     }
 
-    fn into_string(self, field: &str) -> Result<String, String> {
+    fn as_string(self, field: &str) -> Result<String, String> {
         match self {
             JsonValue::String(s) => Ok(s),
             _ => Err(format!("Field '{field}' must be a string")),
         }
     }
 
-    fn into_bool(self, field: &str) -> Result<bool, String> {
+    fn as_bool(self, field: &str) -> Result<bool, String> {
         match self {
             JsonValue::Bool(b) => Ok(b),
             _ => Err(format!("Field '{field}' must be a boolean")),
@@ -1215,8 +1216,8 @@ mod tests {
             true,
         );
         let id2 = store.add(
-            "Projects\nOverview",
-            PathBuf::from("E:\\Archive\\Projects"),
+            "Projekte\nÜbersicht 🚀",
+            PathBuf::from("G:\\Workspace\\Projekte"),
             BookmarkKind::QuickAccess,
             false,
         );

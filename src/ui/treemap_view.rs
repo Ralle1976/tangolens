@@ -2,11 +2,15 @@
 //! Top-Space-Hogs bar, adaptive high-contrast labels, and rich hover tooltips.
 
 use crate::treemap::{
-    breadcrumbs_for, category_color32, hit_test, layout_squarified, rect_color32, RectBounds,
+    breadcrumbs_for, category_color32, category_color_shaded, dominant_category_for_node, hit_test,
+    hit_test_with_containers, layout_squarified_with_containers, node_category_breakdown,
+    rect_color32, FolderContainer, RectBounds, FOLDER_HEADER_HEIGHT, FOLDER_HEADER_MIN_H,
+    FOLDER_HEADER_MIN_W, MIN_READABLE_TILE_PX,
 };
 use crate::types::{DiskTree, FileCategory, NodeId, TreemapRect};
 use crate::ui::theme::{contrast_ratio, TangoTheme};
 use crate::ui::{format_bytes, format_unix_timestamp, truncate_middle};
+use egui::epaint::{Mesh, Vertex};
 use egui::{
     Align, Align2, Color32, FontId, Frame, Margin, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2,
 };
@@ -15,7 +19,7 @@ use egui::{
 const MAX_DEPTH_LIMIT: usize = 4;
 
 /// Minimum pixel size passed to the squarified layout engine.
-const DEFAULT_MIN_TILE_PX: f32 = 8.0;
+const DEFAULT_MIN_TILE_PX: f32 = MIN_READABLE_TILE_PX;
 
 /// User interaction emitted by [`render_treemap_view`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +32,30 @@ pub enum TreemapAction {
     DrillDown(NodeId),
     /// User navigated up to the parent directory (right-click or Up button).
     NavigateUp(NodeId),
+    /// User requested safely moving the selected node to the OS Recycle Bin.
+    RecycleNode(NodeId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreemapLayoutCacheKey {
+    tree_ptr: usize,
+    tree_len: usize,
+    current_root: NodeId,
+    root_sig: (u64, u64, u64),
+    max_depth: usize,
+    min_tile_px_bits: u32,
+    bounds_bits: [u32; 4],
+}
+
+type HogsCacheKey = (usize, usize, NodeId, (u64, u64, u64));
+
+#[derive(Debug, Clone, Default)]
+struct TreemapLayoutCache {
+    layout_key: Option<TreemapLayoutCacheKey>,
+    rects: Vec<TreemapRect>,
+    containers: Vec<FolderContainer>,
+    hogs_key: Option<HogsCacheKey>,
+    top_hogs: Vec<SpaceHog>,
 }
 
 /// Persistent UI state for the interactive treemap canvas.
@@ -40,6 +68,8 @@ pub struct TreemapViewState {
     pub min_tile_px: f32,
     pub show_top_hogs: bool,
     pub category_filter: Option<FileCategory>,
+    pub confirm_recycle_node: Option<NodeId>,
+    cache: TreemapLayoutCache,
 }
 
 impl TreemapViewState {
@@ -53,7 +83,18 @@ impl TreemapViewState {
             min_tile_px: DEFAULT_MIN_TILE_PX,
             show_top_hogs: true,
             category_filter: None,
+            confirm_recycle_node: None,
+            cache: TreemapLayoutCache::default(),
         }
+    }
+
+    /// Clear cached treemap layout rectangles and top-space-hogs (call when swapping trees).
+    pub fn invalidate_cache(&mut self) {
+        self.cache.layout_key = None;
+        self.cache.rects.clear();
+        self.cache.containers.clear();
+        self.cache.hogs_key = None;
+        self.cache.top_hogs.clear();
     }
 
     /// Ensure `current_root` and `selected` remain valid inside `tree`.
@@ -74,6 +115,7 @@ impl TreemapViewState {
             return TreemapAction::None;
         };
         self.selected = Some(node_id);
+        self.confirm_recycle_node = None;
         if entry.is_dir && node_id != self.current_root && !entry.children.is_empty() {
             self.current_root = node_id;
             TreemapAction::DrillDown(node_id)
@@ -124,43 +166,53 @@ pub fn top_space_hogs(tree: &DiskTree, root: NodeId, limit: usize) -> Vec<SpaceH
         return Vec::new();
     };
 
-    let mut children: Vec<SpaceHog> = root_entry
-        .children
-        .iter()
-        .filter_map(|&cid| {
-            let child = tree.get(cid)?;
-            if child.size_bytes == 0 {
-                return None;
+    // Collect lightweight `(id, size)` tuples first so we never clone names for thousands of siblings.
+    let mut ranked: Vec<(NodeId, u64)> = Vec::with_capacity(root_entry.children.len());
+    let mut total: u64 = 0;
+    for &cid in &root_entry.children {
+        if let Some(child) = tree.get(cid) {
+            if child.size_bytes > 0 {
+                ranked.push((cid, child.size_bytes));
+                total = total.saturating_add(child.size_bytes);
             }
-            Some(SpaceHog {
-                node_id: cid,
-                name: child.name.clone(),
-                is_dir: child.is_dir,
-                size_bytes: child.size_bytes,
-                share_pct: 0.0,
-                category: child.category,
-            })
-        })
-        .collect();
+        }
+    }
 
-    let total: u64 = children.iter().map(|c| c.size_bytes).sum();
     let denom = if total > 0 {
         total as f64
     } else {
         root_entry.size_bytes.max(1) as f64
     };
 
-    for hog in &mut children {
-        hog.share_pct = ((hog.size_bytes as f64 / denom) * 100.0) as f32;
-    }
-
-    children.sort_by(|a, b| {
-        b.size_bytes
-            .cmp(&a.size_bytes)
-            .then_with(|| a.name.cmp(&b.name))
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| {
+            let na = tree.get(a.0).map(|e| e.name.as_str()).unwrap_or("");
+            let nb = tree.get(b.0).map(|e| e.name.as_str()).unwrap_or("");
+            na.cmp(nb)
+        })
     });
-    children.truncate(limit);
-    children
+    ranked.truncate(limit);
+
+    let use_fast_cat = tree.precomputed_rollups || tree.len() > 2_000;
+    ranked
+        .into_iter()
+        .filter_map(|(cid, size_bytes)| {
+            let child = tree.get(cid)?;
+            let category = if child.is_dir && !use_fast_cat {
+                dominant_category_for_node(tree, cid)
+            } else {
+                child.category
+            };
+            Some(SpaceHog {
+                node_id: cid,
+                name: child.name.clone(),
+                is_dir: child.is_dir,
+                size_bytes,
+                share_pct: ((size_bytes as f64 / denom) * 100.0) as f32,
+                category,
+            })
+        })
+        .collect()
 }
 
 /// Pick white or dark slate text depending on which yields stronger WCAG contrast against `bg`.
@@ -234,7 +286,7 @@ pub fn render_treemap_view(
                     .is_some();
 
             if ui
-                .add_enabled(can_up, egui::Button::new("Up"))
+                .add_enabled(can_up, egui::Button::new("<- Back / Up"))
                 .on_hover_text("Navigate to parent folder (or right-click canvas)")
                 .clicked()
             {
@@ -267,6 +319,51 @@ pub fn render_treemap_view(
             }
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if let Some(sel_id) = state.selected {
+                    if sel_id != tree.root {
+                        if let Some(sel_entry) = tree.get(sel_id) {
+                            let is_confirm = state.confirm_recycle_node == Some(sel_id);
+                            if is_confirm {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Confirm Recycle")
+                                            .small()
+                                            .strong()
+                                            .color(theme.danger_text),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Send '{}' ({}) to Windows Recycle Bin",
+                                        sel_entry.name,
+                                        format_bytes(sel_entry.size_bytes)
+                                    ))
+                                    .clicked()
+                                {
+                                    state.confirm_recycle_node = None;
+                                    action = TreemapAction::RecycleNode(sel_id);
+                                }
+                                if ui.button(egui::RichText::new("Cancel").small()).clicked() {
+                                    state.confirm_recycle_node = None;
+                                }
+                            } else if ui
+                                .button(
+                                    egui::RichText::new("Recycle Selected")
+                                        .small()
+                                        .color(theme.danger_text),
+                                )
+                                .on_hover_text(format!(
+                                    "Move '{}' ({}) to OS Recycle Bin",
+                                    sel_entry.name,
+                                    format_bytes(sel_entry.size_bytes)
+                                ))
+                                .clicked()
+                            {
+                                state.confirm_recycle_node = Some(sel_id);
+                            }
+                            ui.separator();
+                        }
+                    }
+                }
+
                 if ui
                     .selectable_label(state.show_top_hogs, "Top Hogs")
                     .on_hover_text("Toggle Top-Space-Hogs bar")
@@ -312,11 +409,24 @@ pub fn render_treemap_view(
 
     ui.add_space(4.0);
 
-    // 2. Top-Space-Hogs bar.
+    let tree_ptr = tree as *const DiskTree as usize;
+    let tree_len = tree.len();
+    let root_sig = tree
+        .get(state.current_root)
+        .map(|e| (e.size_bytes, e.file_count, e.dir_count))
+        .unwrap_or((0, 0, 0));
+
+    // 2. Top-Space-Hogs bar (cached per tree/root snapshot).
     let mut hog_hovered: Option<NodeId> = None;
+    let mut clicked_hog: Option<NodeId> = None;
     if state.show_top_hogs {
-        let hogs = top_space_hogs(tree, state.current_root, 5);
-        if !hogs.is_empty() {
+        let hogs_key = (tree_ptr, tree_len, state.current_root, root_sig);
+        if state.cache.hogs_key != Some(hogs_key) {
+            state.cache.top_hogs = top_space_hogs(tree, state.current_root, 5);
+            state.cache.hogs_key = Some(hogs_key);
+        }
+        let selected_node = state.selected;
+        if !state.cache.top_hogs.is_empty() {
             Frame::none()
                 .fill(theme.bg_panel)
                 .stroke(Stroke::new(1.0_f32, theme.border_subtle))
@@ -332,9 +442,9 @@ pub fn render_treemap_view(
                                 .color(theme.text_secondary),
                         );
 
-                        for hog in &hogs {
+                        for hog in &state.cache.top_hogs {
                             let cat_color = category_color32(hog.category);
-                            let is_sel = state.selected == Some(hog.node_id);
+                            let is_sel = selected_node == Some(hog.node_id);
                             let chip_fill = if is_sel {
                                 theme.bg_selected
                             } else {
@@ -385,15 +495,18 @@ pub fn render_treemap_view(
                                 hog_hovered = Some(hog.node_id);
                             }
                             if btn_resp.clicked() {
-                                let act = state.activate_node(tree, hog.node_id);
-                                if act != TreemapAction::None {
-                                    action = act;
-                                }
+                                clicked_hog = Some(hog.node_id);
                             }
                         }
                     });
                 });
             ui.add_space(4.0);
+        }
+    }
+    if let Some(hid) = clicked_hog {
+        let act = state.activate_node(tree, hid);
+        if act != TreemapAction::None {
+            action = act;
         }
     }
 
@@ -411,15 +524,7 @@ pub fn render_treemap_view(
                         .small()
                         .color(theme.text_secondary),
                 );
-                let categories = [
-                    FileCategory::Code,
-                    FileCategory::Media,
-                    FileCategory::Archive,
-                    FileCategory::Document,
-                    FileCategory::Executable,
-                    FileCategory::System,
-                    FileCategory::Other,
-                ];
+                let categories = FileCategory::ALL;
                 for cat in categories {
                     let active = state.category_filter == Some(cat);
                     let color = category_color32(cat);
@@ -461,15 +566,38 @@ pub fn render_treemap_view(
         inner_rect.height(),
     );
 
-    let rects = layout_squarified(
-        tree,
-        state.current_root,
-        bounds,
-        state.max_depth,
-        state.min_tile_px,
-    );
+    let layout_root_sig = tree
+        .get(state.current_root)
+        .map(|e| (e.size_bytes, e.file_count, e.dir_count))
+        .unwrap_or((0, 0, 0));
+    let layout_key = TreemapLayoutCacheKey {
+        tree_ptr,
+        tree_len,
+        current_root: state.current_root,
+        root_sig: layout_root_sig,
+        max_depth: state.max_depth,
+        min_tile_px_bits: state.min_tile_px.to_bits(),
+        bounds_bits: [
+            bounds.x.to_bits(),
+            bounds.y.to_bits(),
+            bounds.w.to_bits(),
+            bounds.h.to_bits(),
+        ],
+    };
+    if state.cache.layout_key.as_ref() != Some(&layout_key) {
+        let (computed_rects, computed_containers) = layout_squarified_with_containers(
+            tree,
+            state.current_root,
+            bounds,
+            state.max_depth,
+            state.min_tile_px,
+        );
+        state.cache.rects = computed_rects;
+        state.cache.containers = computed_containers;
+        state.cache.layout_key = Some(layout_key);
+    }
 
-    if rects.is_empty() {
+    if state.cache.rects.is_empty() {
         painter.text(
             inner_rect.center(),
             Align2::CENTER_CENTER,
@@ -489,13 +617,20 @@ pub fn render_treemap_view(
     let pointer_hit = response
         .hover_pos()
         .filter(|pos| inner_rect.contains(*pos))
-        .and_then(|pos| hit_test(&rects, pos.x, pos.y))
-        .map(|r| r.node_id);
+        .and_then(|pos| {
+            hit_test_with_containers(&state.cache.rects, &state.cache.containers, pos.x, pos.y)
+        });
 
     state.hovered = hog_hovered.or(pointer_hit);
 
     let tile_border_color = theme.bg_canvas;
-    for r in &rects {
+
+    // Paint nested folder containers & header strips underneath/around their child tiles.
+    for c in &state.cache.containers {
+        draw_folder_container(&painter, tree, c, state, tile_border_color);
+    }
+
+    for r in &state.cache.rects {
         let tile = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
         let mut fill = rect_color32(r);
 
@@ -511,7 +646,7 @@ pub fn render_treemap_view(
             fill = lighten_color(fill, 0.14);
         }
 
-        painter.rect_filled(tile, Rounding::ZERO, fill);
+        paint_cushion_tile(&painter, tile, fill);
         // Crisp 1px border around legible tiles; skip borders on sub-6px slivers to avoid moiré static.
         if r.w >= 6.0 && r.h >= 6.0 {
             painter.rect_stroke(
@@ -538,34 +673,73 @@ pub fn render_treemap_view(
         draw_tile_label(&painter, tile, r, fill, tree);
     }
 
-    // Left-click: drill down into directory (or select leaf file).
+    // Left-click: drill down into directory (or select leaf file, or header strip).
+    let mut pending_activate: Option<NodeId> = None;
     if response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
-            if let Some(hit) = hit_test(&rects, pos.x, pos.y) {
-                let target_id = resolve_click_target(tree, state.current_root, hit);
-                let act = state.activate_node(tree, target_id);
-                if act != TreemapAction::None {
-                    action = act;
-                }
-            }
+            pending_activate = if let Some(hit) = hit_test(&state.cache.rects, pos.x, pos.y) {
+                Some(resolve_click_target(tree, state.current_root, hit))
+            } else {
+                hit_test_with_containers(&state.cache.rects, &state.cache.containers, pos.x, pos.y)
+            };
         }
     }
 
     // Right-click anywhere on canvas navigates up.
-    if response.secondary_clicked() {
-        let up_act = state.navigate_up(tree);
-        if up_act != TreemapAction::None {
-            action = up_act;
+    let navigate_up_requested = response.secondary_clicked();
+
+    // Rich hover tooltip (supports both leaf tiles and folder container header strips).
+    if let Some(hover_id) = pointer_hit {
+        let hover_rect = state
+            .cache
+            .rects
+            .iter()
+            .find(|r| r.node_id == hover_id)
+            .cloned()
+            .or_else(|| {
+                state
+                    .cache
+                    .containers
+                    .iter()
+                    .find(|c| c.node_id == hover_id)
+                    .map(|c| {
+                        let total_sz = tree
+                            .get(state.current_root)
+                            .map(|e| e.size_bytes)
+                            .unwrap_or(1)
+                            .max(1);
+                        TreemapRect {
+                            node_id: c.node_id,
+                            x: c.x,
+                            y: c.y,
+                            w: c.w,
+                            h: c.h,
+                            label: c.label.clone(),
+                            size_bytes: c.size_bytes,
+                            depth: c.depth,
+                            category: c.category,
+                            share_pct: ((c.size_bytes as f64 / total_sz as f64) * 100.0) as f32,
+                        }
+                    })
+            });
+        if let Some(hovered_rect) = hover_rect {
+            let entry_opt = tree.get(hover_id);
+            let mix = node_category_breakdown(tree, hover_id);
+            response.on_hover_ui_at_pointer(|ui| {
+                render_hover_tooltip(ui, theme, &hovered_rect, entry_opt, &mix);
+            });
         }
     }
 
-    // Rich hover tooltip.
-    if let Some(hover_id) = pointer_hit {
-        if let Some(hovered_rect) = rects.iter().find(|r| r.node_id == hover_id) {
-            let entry_opt = tree.get(hover_id);
-            response.on_hover_ui_at_pointer(|ui| {
-                render_hover_tooltip(ui, theme, hovered_rect, entry_opt);
-            });
+    if let Some(tid) = pending_activate {
+        let act = state.activate_node(tree, tid);
+        if act != TreemapAction::None {
+            action = act;
+        }
+    } else if navigate_up_requested {
+        let up_act = state.navigate_up(tree);
+        if up_act != TreemapAction::None {
+            action = up_act;
         }
     }
 
@@ -593,6 +767,148 @@ fn resolve_click_target(tree: &DiskTree, current_root: NodeId, hit: &TreemapRect
     hit.node_id
 }
 
+fn paint_cushion_tile(painter: &egui::Painter, tile: Rect, base: Color32) {
+    if tile.width() >= 10.0 && tile.height() >= 10.0 {
+        let top = lighten_color(base, 0.12);
+        let bottom = darken_color(base, 0.14);
+        let mut mesh = Mesh::default();
+        let tl = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos: tile.left_top(),
+            uv: Pos2::ZERO,
+            color: top,
+        });
+        mesh.vertices.push(Vertex {
+            pos: tile.right_top(),
+            uv: Pos2::ZERO,
+            color: top,
+        });
+        mesh.vertices.push(Vertex {
+            pos: tile.right_bottom(),
+            uv: Pos2::ZERO,
+            color: bottom,
+        });
+        mesh.vertices.push(Vertex {
+            pos: tile.left_bottom(),
+            uv: Pos2::ZERO,
+            color: bottom,
+        });
+        mesh.indices
+            .extend_from_slice(&[tl, tl + 1, tl + 2, tl, tl + 2, tl + 3]);
+        painter.add(mesh);
+
+        // Subtle 1px top specular bevel highlight.
+        painter.line_segment(
+            [
+                Pos2::new(tile.min.x + 1.0, tile.min.y + 1.0),
+                Pos2::new(tile.max.x - 1.0, tile.min.y + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
+        );
+    } else {
+        painter.rect_filled(tile, Rounding::ZERO, base);
+    }
+}
+
+fn draw_folder_container(
+    painter: &egui::Painter,
+    tree: &DiskTree,
+    container: &FolderContainer,
+    state: &TreemapViewState,
+    border_color: Color32,
+) {
+    let outer = Rect::from_min_size(
+        Pos2::new(container.x, container.y),
+        Vec2::new(container.w, container.h),
+    );
+    let [r, g, b, a] = category_color_shaded(container.category, container.depth);
+    let mut base = Color32::from_rgba_unmultiplied(r, g, b, a);
+    if let Some(filter_cat) = state.category_filter {
+        if container.category != filter_cat {
+            base = base.linear_multiply(0.28);
+        }
+    }
+    let is_hovered = state.hovered == Some(container.node_id);
+    if is_hovered {
+        base = lighten_color(base, 0.10);
+    }
+
+    let mix = node_category_breakdown(tree, container.node_id);
+    let total_mix: u64 = mix.iter().map(|(_, b)| *b).sum();
+    let is_mixed = mix.len() >= 2 && total_mix > 0 && (mix[0].1 as f64 / total_mix as f64) < 0.80;
+
+    let header_bg = darken_color(base, 0.28);
+    let header_rect = Rect::from_min_size(
+        outer.min,
+        Vec2::new(outer.width(), FOLDER_HEADER_HEIGHT.min(outer.height())),
+    );
+    painter.rect_filled(outer, Rounding::ZERO, darken_color(base, 0.42));
+    painter.rect_filled(header_rect, Rounding::ZERO, header_bg);
+    painter.line_segment(
+        [
+            Pos2::new(header_rect.min.x + 1.0, header_rect.min.y + 1.0),
+            Pos2::new(header_rect.max.x - 1.0, header_rect.min.y + 1.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
+    );
+    // Draw a subtle multi-color category mix bar along the bottom of the folder header when mixed.
+    if is_mixed && header_rect.width() >= 24.0 && header_rect.height() >= 8.0 {
+        let mut cur_x = header_rect.min.x + 1.0;
+        let bar_w = (header_rect.width() - 2.0).max(1.0);
+        let bar_y = header_rect.max.y - 2.5;
+        for (idx, (cat, bytes)) in mix.iter().take(4).enumerate() {
+            let seg_w = if idx + 1 == mix.len().min(4) {
+                (header_rect.max.x - 1.0 - cur_x).max(1.0)
+            } else {
+                (((*bytes as f64 / total_mix as f64) as f32) * bar_w).max(2.0)
+            };
+            let seg_rect = Rect::from_min_size(Pos2::new(cur_x, bar_y), Vec2::new(seg_w, 2.0));
+            painter.rect_filled(seg_rect, Rounding::ZERO, category_color32(*cat));
+            cur_x += seg_w;
+            if cur_x >= header_rect.max.x - 1.0 {
+                break;
+            }
+        }
+    }
+    painter.rect_stroke(outer, Rounding::ZERO, Stroke::new(1.0_f32, border_color));
+
+    if outer.width() >= FOLDER_HEADER_MIN_W && outer.height() >= FOLDER_HEADER_MIN_H {
+        let ink = adaptive_text_color(header_bg);
+        let clip_painter = painter.with_clip_rect(header_rect.shrink2(Vec2::new(4.0, 1.0)));
+        let size_str = format_bytes(container.size_bytes);
+        let show_size = outer.width() >= 120.0;
+        let avail_name_w = if show_size {
+            (outer.width() - 68.0).max(28.0)
+        } else {
+            (outer.width() - 10.0).max(24.0)
+        };
+        let max_chars = (avail_name_w / 6.0).floor().max(4.0) as usize;
+        let raw_title = if is_mixed && outer.width() >= 165.0 {
+            format!("{}/ · Mixed", container.label)
+        } else {
+            format!("{}/", container.label)
+        };
+        let label = truncate_middle(&raw_title, max_chars);
+
+        clip_painter.text(
+            Pos2::new(header_rect.min.x + 5.0, header_rect.center().y - 1.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(10.5),
+            ink,
+        );
+        if show_size {
+            clip_painter.text(
+                Pos2::new(header_rect.max.x - 5.0, header_rect.center().y - 1.0),
+                Align2::RIGHT_CENTER,
+                size_str,
+                FontId::proportional(9.5),
+                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 210),
+            );
+        }
+    }
+}
+
 fn draw_tile_label(
     painter: &egui::Painter,
     tile: Rect,
@@ -604,8 +920,65 @@ fn draw_tile_label(
         return;
     }
 
+    let is_grouped_tail = rect.label.starts_with('+') && rect.label.ends_with(" smaller");
+    let is_dir = !is_grouped_tail && tree.get(rect.node_id).map(|e| e.is_dir).unwrap_or(false);
+
+    // Collapsed folder tiles large enough get a crisp header strip matching subdivided containers.
+    if is_dir && tile.width() >= FOLDER_HEADER_MIN_W && tile.height() >= FOLDER_HEADER_MIN_H {
+        let header_bg = darken_color(fill, 0.28);
+        let header_rect =
+            Rect::from_min_size(tile.min, Vec2::new(tile.width(), FOLDER_HEADER_HEIGHT));
+        painter.rect_filled(header_rect, Rounding::ZERO, header_bg);
+        painter.line_segment(
+            [
+                Pos2::new(header_rect.min.x + 1.0, header_rect.max.y),
+                Pos2::new(header_rect.max.x - 1.0, header_rect.max.y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_black_alpha(64)),
+        );
+
+        let header_ink = adaptive_text_color(header_bg);
+        let max_chars = ((tile.width() - 10.0) / 6.0).floor().max(4.0) as usize;
+        let header_name = truncate_middle(&format!("{}/", rect.label), max_chars);
+        let header_painter = painter.with_clip_rect(header_rect.shrink2(Vec2::new(3.0, 0.0)));
+        header_painter.text(
+            Pos2::new(header_rect.min.x + 5.0, header_rect.center().y),
+            Align2::LEFT_CENTER,
+            header_name,
+            FontId::proportional(10.5),
+            header_ink,
+        );
+
+        let body_ink = adaptive_text_color(fill);
+        let body_top = header_rect.max.y + 4.0;
+        let body_painter = painter.with_clip_rect(tile.shrink(2.0));
+        let sub_text = if tile.width() >= 120.0 {
+            format!("{} ({:.1}%)", format_bytes(rect.size_bytes), rect.share_pct)
+        } else {
+            format_bytes(rect.size_bytes)
+        };
+        body_painter.text(
+            Pos2::new(tile.min.x + 5.0, body_top),
+            Align2::LEFT_TOP,
+            sub_text,
+            FontId::proportional(10.5),
+            Color32::from_rgba_unmultiplied(body_ink.r(), body_ink.g(), body_ink.b(), 230),
+        );
+        if tile.height() >= 58.0 && tile.width() >= 96.0 {
+            if let Some(entry) = tree.get(rect.node_id) {
+                body_painter.text(
+                    Pos2::new(tile.min.x + 5.0, body_top + 14.0),
+                    Align2::LEFT_TOP,
+                    format!("{} files", entry.file_count),
+                    FontId::proportional(9.5),
+                    Color32::from_rgba_unmultiplied(body_ink.r(), body_ink.g(), body_ink.b(), 190),
+                );
+            }
+        }
+        return;
+    }
+
     let ink = adaptive_text_color(fill);
-    let is_dir = tree.get(rect.node_id).map(|e| e.is_dir).unwrap_or(false);
     let suffix = if is_dir { "/" } else { "" };
     let raw_name = format!("{}{}", rect.label, suffix);
 
@@ -651,11 +1024,17 @@ fn render_hover_tooltip(
     theme: &TangoTheme,
     rect: &TreemapRect,
     entry: Option<&crate::types::FileEntry>,
+    mix: &[(FileCategory, u64)],
 ) {
     ui.set_max_width(420.0);
     let is_dir = entry.map(|e| e.is_dir).unwrap_or(false);
-    let kind_label = if is_dir {
-        "Folder".to_string()
+    let total_mix: u64 = mix.iter().map(|(_, b)| *b).sum();
+    let is_mixed =
+        is_dir && mix.len() >= 2 && total_mix > 0 && (mix[0].1 as f64 / total_mix as f64) < 0.80;
+    let kind_label = if is_mixed {
+        format!("Mixed Folder · Top: {}", rect.category.label())
+    } else if is_dir {
+        format!("Folder · {}", rect.category.label())
     } else {
         format!("{} File", rect.category.label())
     };
@@ -749,6 +1128,28 @@ fn render_hover_tooltip(
                         .color(theme.text_secondary),
                 );
                 ui.end_row();
+
+                if e.is_dir && total_mix > 0 && mix.len() >= 2 {
+                    let breakdown_str: Vec<String> = mix
+                        .iter()
+                        .take(3)
+                        .map(|(cat, bytes)| {
+                            let pct = ((*bytes as f64 / total_mix as f64) * 100.0).round() as u32;
+                            format!("{} {}%", cat.label(), pct)
+                        })
+                        .collect();
+                    ui.label(
+                        egui::RichText::new("Content Mix:")
+                            .small()
+                            .color(theme.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(breakdown_str.join(" · "))
+                            .small()
+                            .color(theme.text_primary),
+                    );
+                    ui.end_row();
+                }
             }
         });
 
@@ -770,6 +1171,17 @@ fn lighten_color(color: Color32, amount: f32) -> Color32 {
         blend(color.r()),
         blend(color.g()),
         blend(color.b()),
+        color.a(),
+    )
+}
+
+fn darken_color(color: Color32, amount: f32) -> Color32 {
+    let factor = (1.0 - amount.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let scale = |c: u8| -> u8 { ((c as f32) * factor).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(
+        scale(color.r()),
+        scale(color.g()),
+        scale(color.b()),
         color.a(),
     )
 }
@@ -870,15 +1282,7 @@ mod tests {
 
     #[test]
     fn adaptive_text_color_meets_wcag_aa_on_all_category_colors() {
-        let categories = [
-            FileCategory::Code,
-            FileCategory::Media,
-            FileCategory::Archive,
-            FileCategory::Document,
-            FileCategory::Executable,
-            FileCategory::System,
-            FileCategory::Other,
-        ];
+        let categories = FileCategory::ALL;
         for cat in categories {
             for depth in 0..=4 {
                 let r = TreemapRect {

@@ -329,11 +329,18 @@ fn end_to_end_v02_compare_diff_archive_preview_and_proofs() {
     assert_eq!(loaded_store.entries().len(), 1);
     assert_eq!(loaded_store.entries()[0].path, left_dir);
 
-    // 4. Headless app CompareDiff wiring smoke check
+    // 4. Headless app CompareDiff wiring smoke check (never blocks UI thread)
     let mut app = TangoLensApp::new(Some(left_dir.clone())).with_bookmarks_path(bm_file);
     app.diff_state.left_root = left_dir.clone();
     app.diff_state.right_root = right_dir.clone();
     app.switch_view_mode(AppViewMode::CompareDiff);
+    app.run_directory_compare();
+    let ctx = egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.diff_plan.is_none() && std::time::Instant::now() < deadline {
+        app.poll_background_tasks(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(app.diff_plan.is_some());
     assert_eq!(app.explorer.bookmarks.len(), 1);
 

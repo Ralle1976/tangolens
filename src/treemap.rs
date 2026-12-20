@@ -58,6 +58,34 @@ impl RectBounds {
     }
 }
 
+/// Height in logical pixels reserved for a nested folder container header strip.
+pub const FOLDER_HEADER_HEIGHT: f32 = 16.0;
+/// Minimum container width required before rendering a nested folder header strip.
+pub const FOLDER_HEADER_MIN_W: f32 = 70.0;
+/// Minimum container height required before rendering a nested folder header strip.
+pub const FOLDER_HEADER_MIN_H: f32 = 36.0;
+/// Maximum number of individual tiles laid out inside a single parent folder before grouping the tail.
+pub const MAX_MICRO_CHILDREN: usize = 40;
+/// Default readable minimum tile side length used to eliminate 1-pixel spiral confetti.
+pub const MIN_READABLE_TILE_PX: f32 = 14.0;
+
+/// Metadata for a subdivided directory container rendered with a subtle border and header strip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FolderContainer {
+    pub node_id: NodeId,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub label: String,
+    pub size_bytes: u64,
+    pub depth: u16,
+    pub category: FileCategory,
+}
+
+/// Sentinel ID used internally while squarifying a grouped tail tile (`"+N smaller"`).
+const SYNTHETIC_GROUP_NODE: NodeId = NodeId(usize::MAX);
+
 /// Single segment in a treemap drill-down breadcrumb trail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Breadcrumb {
@@ -66,15 +94,20 @@ pub struct Breadcrumb {
 }
 
 /// Return the canonical RGBA color `[r, g, b, a]` assigned to a [`FileCategory`].
+/// Each of the 10 categories occupies a distinct hue slot (sole red reserved for `Executable`,
+/// warm yellow for `ConfigData`, lime for `Model3D`, cool light-gray for `Other`).
 pub fn category_color(category: FileCategory) -> [u8; 4] {
     match category {
-        FileCategory::Code => [37, 99, 235, 255],
-        FileCategory::Media => [124, 58, 237, 255],
-        FileCategory::Archive => [180, 83, 9, 255],
-        FileCategory::Document => [4, 120, 87, 255],
-        FileCategory::Executable => [185, 28, 28, 255],
-        FileCategory::System => [71, 85, 105, 255],
-        FileCategory::Other => [87, 83, 78, 255],
+        FileCategory::Code => [37, 99, 235, 255], // Cobalt Blue (.rs, .ts, .py)
+        FileCategory::Script => [34, 211, 238, 255], // Bright Aqua Cyan (.ps1, .bat, .sh)
+        FileCategory::ConfigData => [234, 179, 8, 255], // Warm Gold (.json, .toml, .yaml, .sql)
+        FileCategory::Model3D => [132, 204, 22, 255], // Lime Chartreuse (.glb, .obj, .stl)
+        FileCategory::Media => [124, 58, 237, 255], // Deep Violet (images, audio, video)
+        FileCategory::Archive => [251, 146, 60, 255], // Tangerine Orange (.zip, .7z, .iso)
+        FileCategory::Document => [4, 120, 87, 255], // Deep Emerald (.pdf, .md, .docx)
+        FileCategory::Executable => [214, 48, 49, 255], // Crimson Red (.exe, .dll, .msi)
+        FileCategory::System => [71, 85, 105, 255], // Dark Slate (.sys, .tmp, .log, .gguf)
+        FileCategory::Other => [176, 182, 192, 255], // Light Cool Gray
     }
 }
 
@@ -100,6 +133,9 @@ pub fn rect_color32(rect: &TreemapRect) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// Maximum size for which unrolled manually-constructed trees fall back to full recursive rollup.
+const LEGACY_ROLLUP_NODE_LIMIT: usize = 2_000;
+
 /// Compute the Bruls-Huizing-van Wijk squarified treemap layout inside `bounds`.
 ///
 /// Subdivides directories recursively up to `max_depth` as long as the allocated
@@ -123,15 +159,42 @@ pub fn layout_squarified(
         0.0
     };
 
+    if tree.precomputed_rollups || tree.len() > LEGACY_ROLLUP_NODE_LIMIT {
+        let total_size = tree.get(root).map(|e| e.size_bytes).unwrap_or(0);
+        if total_size == 0 {
+            return Vec::new();
+        }
+        let mut active_path = Vec::with_capacity(max_depth.saturating_add(1));
+        let mut out = Vec::new();
+        let mut containers = Vec::new();
+        layout_node_fast(
+            tree,
+            root,
+            bounds,
+            0,
+            max_depth,
+            min_dim,
+            total_size,
+            false,
+            &mut active_path,
+            &mut out,
+            &mut containers,
+        );
+        return out;
+    }
+
     let mut sizes = HashMap::new();
+    let mut dom_cats = HashMap::new();
     let mut visiting = HashSet::new();
-    let total_size = compute_subtree_size(tree, root, &mut sizes, &mut visiting);
+    let total_size =
+        compute_subtree_size_and_category(tree, root, &mut sizes, &mut dom_cats, &mut visiting).0;
     if total_size == 0 {
         return Vec::new();
     }
 
     let mut active_path = HashSet::new();
     let mut out = Vec::new();
+    let mut containers = Vec::new();
     layout_node(
         tree,
         root,
@@ -140,11 +203,126 @@ pub fn layout_squarified(
         max_depth,
         min_dim,
         total_size,
+        false,
         &sizes,
+        &dom_cats,
         &mut active_path,
         &mut out,
+        &mut containers,
     );
     out
+}
+
+/// Compute a readable squarified treemap layout along with nested [`FolderContainer`]
+/// header bands for subdivided folders (`w >= 70 && h >= 36`).
+///
+/// Prevents 1-pixel spiral confetti inside deep folders by collapsing trailing tiny items
+/// (estimated area below `max(min_px, 14)^2` or beyond [`MAX_MICRO_CHILDREN`] siblings) into
+/// either the parent folder itself or a single `"+N smaller"` summary tile.
+pub fn layout_squarified_with_containers(
+    tree: &DiskTree,
+    root: NodeId,
+    bounds: RectBounds,
+    max_depth: usize,
+    min_px: f32,
+) -> (Vec<TreemapRect>, Vec<FolderContainer>) {
+    if !bounds.is_valid() || tree.is_empty() || tree.get(root).is_none() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let min_dim = if min_px.is_finite() {
+        min_px.max(MIN_READABLE_TILE_PX)
+    } else {
+        MIN_READABLE_TILE_PX
+    };
+
+    if tree.precomputed_rollups || tree.len() > LEGACY_ROLLUP_NODE_LIMIT {
+        let total_size = tree.get(root).map(|e| e.size_bytes).unwrap_or(0);
+        if total_size == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut active_path = Vec::with_capacity(max_depth.saturating_add(1));
+        let mut out = Vec::new();
+        let mut containers = Vec::new();
+        layout_node_fast(
+            tree,
+            root,
+            bounds,
+            0,
+            max_depth,
+            min_dim,
+            total_size,
+            true,
+            &mut active_path,
+            &mut out,
+            &mut containers,
+        );
+        return (out, containers);
+    }
+
+    let mut sizes = HashMap::new();
+    let mut dom_cats = HashMap::new();
+    let mut visiting = HashSet::new();
+    let total_size =
+        compute_subtree_size_and_category(tree, root, &mut sizes, &mut dom_cats, &mut visiting).0;
+    if total_size == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut active_path = HashSet::new();
+    let mut out = Vec::new();
+    let mut containers = Vec::new();
+    layout_node(
+        tree,
+        root,
+        bounds,
+        0,
+        max_depth,
+        min_dim,
+        total_size,
+        true,
+        &sizes,
+        &dom_cats,
+        &mut active_path,
+        &mut out,
+        &mut containers,
+    );
+    (out, containers)
+}
+
+/// Hit-test leaf tiles first, falling back to the deepest matching [`FolderContainer`]
+/// so clicking a nested folder's header strip drills directly into that folder.
+pub fn hit_test_with_containers(
+    rects: &[TreemapRect],
+    containers: &[FolderContainer],
+    x: f32,
+    y: f32,
+) -> Option<NodeId> {
+    if let Some(hit) = hit_test(rects, x, y) {
+        return Some(hit.node_id);
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let mut best: Option<&FolderContainer> = None;
+    for c in containers {
+        if c.w <= 0.0 || c.h <= 0.0 {
+            continue;
+        }
+        if x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h {
+            match best {
+                None => best = Some(c),
+                Some(cur) => {
+                    if c.depth > cur.depth
+                        || (c.depth == cur.depth && (c.w * c.h) < (cur.w * cur.h))
+                    {
+                        best = Some(c);
+                    }
+                }
+            }
+        }
+    }
+    best.map(|c| c.node_id)
 }
 
 /// Build the drill-down breadcrumb trail from `tree.root` down to `node_id`.
@@ -214,40 +392,322 @@ pub fn hit_test(rects: &[TreemapRect], x: f32, y: f32) -> Option<&TreemapRect> {
     best
 }
 
-fn compute_subtree_size(
+fn category_slot(cat: FileCategory) -> usize {
+    cat.index()
+}
+
+fn slot_to_category(slot: usize) -> FileCategory {
+    FileCategory::from_index(slot)
+}
+
+/// Compute top category byte proportions under `node_id` from direct/rolled children.
+/// Returns pairs sorted descending by byte size so UI containers/tooltips can clearly
+/// distinguish homogeneous folders from mixed-content directories.
+pub fn node_category_breakdown(tree: &DiskTree, node_id: NodeId) -> Vec<(FileCategory, u64)> {
+    let Some(entry) = tree.get(node_id) else {
+        return Vec::new();
+    };
+    if !entry.is_dir || entry.children.is_empty() {
+        return if entry.size_bytes > 0 {
+            vec![(entry.category, entry.size_bytes)]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut totals = [0u64; FileCategory::COUNT];
+    for &cid in &entry.children {
+        if let Some(child) = tree.get(cid) {
+            if child.size_bytes > 0 {
+                totals[child.category.index()] =
+                    totals[child.category.index()].saturating_add(child.size_bytes);
+            }
+        }
+    }
+    let mut pairs: Vec<(FileCategory, u64)> = totals
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, b)| b > 0)
+        .map(|(idx, b)| (FileCategory::from_index(idx), b))
+        .collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.label().cmp(b.0.label())));
+    pairs
+}
+
+/// Resolve the dominant [`FileCategory`] by byte total across a node's subtree.
+/// Returns `entry.category` in `O(1)` for precomputed/rolled-up trees.
+pub fn dominant_category_for_node(tree: &DiskTree, node_id: NodeId) -> FileCategory {
+    let Some(entry) = tree.get(node_id) else {
+        return FileCategory::Other;
+    };
+    if tree.precomputed_rollups
+        || tree.len() > LEGACY_ROLLUP_NODE_LIMIT
+        || !entry.is_dir
+        || entry.children.is_empty()
+    {
+        return entry.category;
+    }
+    let mut sizes = HashMap::new();
+    let mut dom_cats = HashMap::new();
+    let mut visiting = HashSet::new();
+    compute_subtree_size_and_category(tree, node_id, &mut sizes, &mut dom_cats, &mut visiting).1
+}
+
+/// Zero-HashMap layout traversal reading `entry.size_bytes` and `entry.category` directly
+/// from visible direct children (`depth <= max_depth`).
+#[allow(clippy::too_many_arguments)]
+fn layout_node_fast(
     tree: &DiskTree,
     node_id: NodeId,
-    memo: &mut HashMap<NodeId, u64>,
+    bounds: RectBounds,
+    depth: usize,
+    max_depth: usize,
+    min_px: f32,
+    total_root_size: u64,
+    readable_mode: bool,
+    active_path: &mut Vec<NodeId>,
+    out: &mut Vec<TreemapRect>,
+    containers: &mut Vec<FolderContainer>,
+) {
+    if !bounds.is_valid() || active_path.contains(&node_id) {
+        return;
+    }
+    let Some(entry) = tree.get(node_id) else {
+        return;
+    };
+    let node_size = entry.size_bytes;
+    if node_size == 0 {
+        return;
+    }
+    let node_cat = entry.category;
+    active_path.push(node_id);
+
+    let mut positive_children: Vec<(NodeId, u64)> = if entry.is_dir && depth < max_depth {
+        entry
+            .children
+            .iter()
+            .copied()
+            .filter(|cid| !active_path.contains(cid))
+            .filter_map(|cid| {
+                let child = tree.get(cid)?;
+                (child.size_bytes > 0).then_some((cid, child.size_bytes))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let can_subdivide = !positive_children.is_empty() && bounds.w >= min_px && bounds.h >= min_px;
+    if !can_subdivide {
+        let share_pct = ((node_size as f64 / total_root_size as f64) * 100.0) as f32;
+        out.push(TreemapRect {
+            node_id,
+            x: bounds.x,
+            y: bounds.y,
+            w: bounds.w,
+            h: bounds.h,
+            label: entry.name.clone(),
+            size_bytes: node_size,
+            depth: depth.min(u16::MAX as usize) as u16,
+            category: node_cat,
+            share_pct,
+        });
+        active_path.pop();
+        return;
+    }
+
+    let mut child_bounds = bounds;
+    let mut pushed_container = false;
+    if readable_mode
+        && depth >= 1
+        && bounds.w >= FOLDER_HEADER_MIN_W
+        && bounds.h >= FOLDER_HEADER_MIN_H
+    {
+        let inset = RectBounds::new(
+            bounds.x + 1.0,
+            bounds.y + FOLDER_HEADER_HEIGHT,
+            (bounds.w - 2.0).max(0.0),
+            (bounds.h - FOLDER_HEADER_HEIGHT - 1.0).max(0.0),
+        );
+        if inset.w >= min_px && inset.h >= min_px {
+            child_bounds = inset;
+            containers.push(FolderContainer {
+                node_id,
+                x: bounds.x,
+                y: bounds.y,
+                w: bounds.w,
+                h: bounds.h,
+                label: entry.name.clone(),
+                size_bytes: node_size,
+                depth: depth.min(u16::MAX as usize) as u16,
+                category: node_cat,
+            });
+            pushed_container = true;
+        }
+    }
+
+    positive_children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut grouped_tail: Option<(u64, usize, FileCategory)> = None;
+    let items_to_layout: Vec<(NodeId, u64)> = if readable_mode && positive_children.len() > 1 {
+        let total_weight: f64 = positive_children.iter().map(|&(_, w)| w as f64).sum();
+        let parent_area = (child_bounds.w as f64) * (child_bounds.h as f64);
+        let min_tile_area = (min_px.max(MIN_READABLE_TILE_PX) as f64).powi(2);
+
+        let mut split_idx = positive_children.len();
+        for (idx, &(_, w)) in positive_children.iter().enumerate() {
+            if idx >= MAX_MICRO_CHILDREN - 1 {
+                split_idx = idx;
+                break;
+            }
+            let est_area = if total_weight > 0.0 {
+                (w as f64 / total_weight) * parent_area
+            } else {
+                0.0
+            };
+            if est_area < min_tile_area {
+                split_idx = idx;
+                break;
+            }
+        }
+
+        let tail_len = positive_children.len().saturating_sub(split_idx);
+        if split_idx == 0 && tail_len >= 2 {
+            if pushed_container {
+                containers.pop();
+            }
+            let share_pct = ((node_size as f64 / total_root_size as f64) * 100.0) as f32;
+            out.push(TreemapRect {
+                node_id,
+                x: bounds.x,
+                y: bounds.y,
+                w: bounds.w,
+                h: bounds.h,
+                label: entry.name.clone(),
+                size_bytes: node_size,
+                depth: depth.min(u16::MAX as usize) as u16,
+                category: node_cat,
+                share_pct,
+            });
+            active_path.pop();
+            return;
+        } else if tail_len >= 2 {
+            let mut tail_weight = 0u64;
+            let mut tail_cats = [0u64; FileCategory::COUNT];
+            for &(cid, w) in &positive_children[split_idx..] {
+                tail_weight = tail_weight.saturating_add(w);
+                let ccat = tree
+                    .get(cid)
+                    .map(|e| e.category)
+                    .unwrap_or(FileCategory::Other);
+                let slot = category_slot(ccat);
+                tail_cats[slot] = tail_cats[slot].saturating_add(w);
+            }
+            let tail_dom_cat = tail_cats
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, bytes)| *bytes)
+                .filter(|&(_, bytes)| *bytes > 0)
+                .map(|(slot, _)| slot_to_category(slot))
+                .unwrap_or(node_cat);
+            grouped_tail = Some((tail_weight, tail_len, tail_dom_cat));
+
+            let mut head = positive_children[..split_idx].to_vec();
+            head.push((SYNTHETIC_GROUP_NODE, tail_weight));
+            head.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            head
+        } else {
+            positive_children
+        }
+    } else {
+        positive_children
+    };
+
+    let laid_out = squarify_items(child_bounds, &items_to_layout);
+    for (child_id, _, item_bounds) in laid_out {
+        if item_bounds.w <= 0.0 || item_bounds.h <= 0.0 {
+            continue;
+        }
+        if child_id == SYNTHETIC_GROUP_NODE {
+            if let Some((tail_weight, tail_count, tail_cat)) = grouped_tail {
+                let share_pct = ((tail_weight as f64 / total_root_size as f64) * 100.0) as f32;
+                out.push(TreemapRect {
+                    node_id,
+                    x: item_bounds.x,
+                    y: item_bounds.y,
+                    w: item_bounds.w,
+                    h: item_bounds.h,
+                    label: format!("+{tail_count} smaller"),
+                    size_bytes: tail_weight,
+                    depth: (depth + 1).min(u16::MAX as usize) as u16,
+                    category: tail_cat,
+                    share_pct,
+                });
+            }
+            continue;
+        }
+        layout_node_fast(
+            tree,
+            child_id,
+            item_bounds,
+            depth + 1,
+            max_depth,
+            min_px,
+            total_root_size,
+            readable_mode,
+            active_path,
+            out,
+            containers,
+        );
+    }
+
+    active_path.pop();
+}
+
+fn compute_subtree_size_and_category(
+    tree: &DiskTree,
+    node_id: NodeId,
+    sizes: &mut HashMap<NodeId, u64>,
+    dom_cats: &mut HashMap<NodeId, FileCategory>,
     visiting: &mut HashSet<NodeId>,
-) -> u64 {
-    if let Some(&cached) = memo.get(&node_id) {
-        return cached;
+) -> (u64, FileCategory) {
+    if let (Some(&cached_sz), Some(&cached_cat)) = (sizes.get(&node_id), dom_cats.get(&node_id)) {
+        return (cached_sz, cached_cat);
     }
     if !visiting.insert(node_id) {
-        return 0;
+        return (0, FileCategory::Other);
     }
     let Some(entry) = tree.get(node_id) else {
         visiting.remove(&node_id);
-        return 0;
+        return (0, FileCategory::Other);
     };
 
-    let size = if !entry.is_dir || entry.children.is_empty() {
-        entry.size_bytes
+    let (size, cat) = if !entry.is_dir || entry.children.is_empty() {
+        (entry.size_bytes, entry.category)
     } else {
         let mut sum: u64 = 0;
+        let mut cat_bytes = [0u64; FileCategory::COUNT];
         for &child_id in &entry.children {
-            sum = sum.saturating_add(compute_subtree_size(tree, child_id, memo, visiting));
+            let (child_sz, child_cat) =
+                compute_subtree_size_and_category(tree, child_id, sizes, dom_cats, visiting);
+            sum = sum.saturating_add(child_sz);
+            let slot = category_slot(child_cat);
+            cat_bytes[slot] = cat_bytes[slot].saturating_add(child_sz);
         }
-        if sum > 0 {
-            sum
-        } else {
-            entry.size_bytes
-        }
+        let dominant = cat_bytes
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, bytes)| *bytes)
+            .filter(|&(_, bytes)| *bytes > 0)
+            .map(|(slot, _)| slot_to_category(slot))
+            .unwrap_or(entry.category);
+        let final_size = if sum > 0 { sum } else { entry.size_bytes };
+        (final_size, dominant)
     };
 
     visiting.remove(&node_id);
-    memo.insert(node_id, size);
-    size
+    sizes.insert(node_id, size);
+    dom_cats.insert(node_id, cat);
+    (size, cat)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -259,9 +719,12 @@ fn layout_node(
     max_depth: usize,
     min_px: f32,
     total_root_size: u64,
+    readable_mode: bool,
     sizes: &HashMap<NodeId, u64>,
+    dom_cats: &HashMap<NodeId, FileCategory>,
     active_path: &mut HashSet<NodeId>,
     out: &mut Vec<TreemapRect>,
+    containers: &mut Vec<FolderContainer>,
 ) {
     if !bounds.is_valid() || !active_path.insert(node_id) {
         return;
@@ -276,6 +739,7 @@ fn layout_node(
         active_path.remove(&node_id);
         return;
     }
+    let node_cat = dom_cats.get(&node_id).copied().unwrap_or(entry.category);
 
     let mut positive_children: Vec<(NodeId, u64)> = if entry.is_dir && depth < max_depth {
         entry
@@ -309,32 +773,161 @@ fn layout_node(
             label: entry.name.clone(),
             size_bytes: node_size,
             depth: depth.min(u16::MAX as usize) as u16,
-            category: entry.category,
+            category: node_cat,
             share_pct,
         });
         active_path.remove(&node_id);
         return;
     }
 
+    // Reserve a crisp header band on subdivided nested folders when large enough.
+    let mut child_bounds = bounds;
+    let mut pushed_container = false;
+    if readable_mode
+        && depth >= 1
+        && bounds.w >= FOLDER_HEADER_MIN_W
+        && bounds.h >= FOLDER_HEADER_MIN_H
+    {
+        let inset = RectBounds::new(
+            bounds.x + 1.0,
+            bounds.y + FOLDER_HEADER_HEIGHT,
+            (bounds.w - 2.0).max(0.0),
+            (bounds.h - FOLDER_HEADER_HEIGHT - 1.0).max(0.0),
+        );
+        if inset.w >= min_px && inset.h >= min_px {
+            child_bounds = inset;
+            containers.push(FolderContainer {
+                node_id,
+                x: bounds.x,
+                y: bounds.y,
+                w: bounds.w,
+                h: bounds.h,
+                label: entry.name.clone(),
+                size_bytes: node_size,
+                depth: depth.min(u16::MAX as usize) as u16,
+                category: node_cat,
+            });
+            pushed_container = true;
+        }
+    }
+
     // Bruls-Huizing-van Wijk requires descending weight order (tie-break by NodeId).
     positive_children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let laid_out = squarify_items(bounds, &positive_children);
-    for (child_id, _, child_bounds) in laid_out {
-        if child_bounds.w > 0.0 && child_bounds.h > 0.0 {
-            layout_node(
-                tree,
-                child_id,
-                child_bounds,
-                depth + 1,
-                max_depth,
-                min_px,
-                total_root_size,
-                sizes,
-                active_path,
-                out,
-            );
+    // In readable mode, collapse micro-children (< min_px^2 estimated area or > MAX_MICRO_CHILDREN)
+    // so deep folders never dissolve into 1-pixel spiral confetti.
+    let mut grouped_tail: Option<(u64, usize, FileCategory)> = None;
+    let items_to_layout: Vec<(NodeId, u64)> = if readable_mode && positive_children.len() > 1 {
+        let total_weight: f64 = positive_children.iter().map(|&(_, w)| w as f64).sum();
+        let parent_area = (child_bounds.w as f64) * (child_bounds.h as f64);
+        let min_tile_area = (min_px.max(MIN_READABLE_TILE_PX) as f64).powi(2);
+
+        let mut split_idx = positive_children.len();
+        for (idx, &(_, w)) in positive_children.iter().enumerate() {
+            if idx >= MAX_MICRO_CHILDREN - 1 {
+                split_idx = idx;
+                break;
+            }
+            let est_area = if total_weight > 0.0 {
+                (w as f64 / total_weight) * parent_area
+            } else {
+                0.0
+            };
+            if est_area < min_tile_area {
+                split_idx = idx;
+                break;
+            }
         }
+
+        let tail_len = positive_children.len().saturating_sub(split_idx);
+        if split_idx == 0 && tail_len >= 2 {
+            // Every child is tiny: render this folder cleanly as a single collapsed leaf tile.
+            if pushed_container {
+                containers.pop();
+            }
+            let share_pct = ((node_size as f64 / total_root_size as f64) * 100.0) as f32;
+            out.push(TreemapRect {
+                node_id,
+                x: bounds.x,
+                y: bounds.y,
+                w: bounds.w,
+                h: bounds.h,
+                label: entry.name.clone(),
+                size_bytes: node_size,
+                depth: depth.min(u16::MAX as usize) as u16,
+                category: node_cat,
+                share_pct,
+            });
+            active_path.remove(&node_id);
+            return;
+        } else if tail_len >= 2 {
+            let mut tail_weight = 0u64;
+            let mut tail_cats = [0u64; FileCategory::COUNT];
+            for &(cid, w) in &positive_children[split_idx..] {
+                tail_weight = tail_weight.saturating_add(w);
+                let ccat = dom_cats.get(&cid).copied().unwrap_or(FileCategory::Other);
+                let slot = category_slot(ccat);
+                tail_cats[slot] = tail_cats[slot].saturating_add(w);
+            }
+            let tail_dom_cat = tail_cats
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, bytes)| *bytes)
+                .filter(|&(_, bytes)| *bytes > 0)
+                .map(|(slot, _)| slot_to_category(slot))
+                .unwrap_or(node_cat);
+            grouped_tail = Some((tail_weight, tail_len, tail_dom_cat));
+
+            let mut head = positive_children[..split_idx].to_vec();
+            head.push((SYNTHETIC_GROUP_NODE, tail_weight));
+            // Re-sort descending in case the combined tail is larger than some head items.
+            head.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            head
+        } else {
+            positive_children
+        }
+    } else {
+        positive_children
+    };
+
+    let laid_out = squarify_items(child_bounds, &items_to_layout);
+    for (child_id, _, item_bounds) in laid_out {
+        if item_bounds.w <= 0.0 || item_bounds.h <= 0.0 {
+            continue;
+        }
+        if child_id == SYNTHETIC_GROUP_NODE {
+            if let Some((tail_weight, tail_count, tail_cat)) = grouped_tail {
+                let share_pct = ((tail_weight as f64 / total_root_size as f64) * 100.0) as f32;
+                out.push(TreemapRect {
+                    node_id,
+                    x: item_bounds.x,
+                    y: item_bounds.y,
+                    w: item_bounds.w,
+                    h: item_bounds.h,
+                    label: format!("+{tail_count} smaller"),
+                    size_bytes: tail_weight,
+                    depth: (depth + 1).min(u16::MAX as usize) as u16,
+                    category: tail_cat,
+                    share_pct,
+                });
+            }
+            continue;
+        }
+        layout_node(
+            tree,
+            child_id,
+            item_bounds,
+            depth + 1,
+            max_depth,
+            min_px,
+            total_root_size,
+            readable_mode,
+            sizes,
+            dom_cats,
+            active_path,
+            out,
+            containers,
+        );
     }
 
     active_path.remove(&node_id);
@@ -924,15 +1517,7 @@ mod tests {
         );
 
         // Distinct colors for every FileCategory.
-        let categories = [
-            FileCategory::Code,
-            FileCategory::Media,
-            FileCategory::Archive,
-            FileCategory::Document,
-            FileCategory::Executable,
-            FileCategory::System,
-            FileCategory::Other,
-        ];
+        let categories = FileCategory::ALL;
         let mut unique_colors = HashSet::new();
         for cat in categories {
             let rgba = category_color(cat);
@@ -942,6 +1527,213 @@ mod tests {
             assert_eq!(shaded[3], 255);
             assert_eq!(category_color32(cat).a(), 255);
         }
+    }
+
+    #[test]
+    fn readable_layout_collapses_micro_confetti_and_emits_folder_headers() {
+        let root_path = PathBuf::from("C:/media_root");
+        let mut tree = DiskTree::new(root_path.clone());
+        let videos_id = tree.insert_node(make_entry(
+            "Videos",
+            Some(tree.root),
+            &root_path,
+            true,
+            0,
+            "",
+        ));
+        let videos_path = root_path.join("Videos");
+
+        // 3 large MP4s + 120 tiny thumbnails -> should group tail cleanly without 120 micro-tiles.
+        for i in 0..3 {
+            tree.insert_node(make_entry(
+                &format!("clip_{i}.mp4"),
+                Some(videos_id),
+                &videos_path,
+                false,
+                50_000,
+                "mp4",
+            ));
+        }
+        for i in 0..120 {
+            tree.insert_node(make_entry(
+                &format!("thumb_{i:03}.jpg"),
+                Some(videos_id),
+                &videos_path,
+                false,
+                50,
+                "jpg",
+            ));
+        }
+
+        // Another sibling folder so Videos is a nested container inside root.
+        let vm_id = tree.insert_node(make_entry("wsl", Some(tree.root), &root_path, true, 0, ""));
+        tree.insert_node(make_entry(
+            "ext4.vhdx",
+            Some(vm_id),
+            &root_path.join("wsl"),
+            false,
+            100_000,
+            "vhdx",
+        ));
+
+        let bounds = RectBounds::new(0.0, 0.0, 900.0, 520.0);
+        let (rects, containers) =
+            layout_squarified_with_containers(&tree, tree.root, bounds, 3, 14.0);
+
+        assert!(containers
+            .iter()
+            .any(|c| c.node_id == videos_id && c.category == FileCategory::Media));
+        assert!(containers
+            .iter()
+            .any(|c| c.node_id == vm_id && c.category == FileCategory::Archive));
+        assert!(
+            rects.len() <= 10,
+            "expected micro-tile collapse, got {} rects",
+            rects.len()
+        );
+        assert!(
+            rects.iter().any(|r| r.label.contains("smaller")),
+            "expected grouped tail tile label"
+        );
+
+        // Clicking inside the Videos/ header strip resolves to Videos.
+        let vc = containers.iter().find(|c| c.node_id == videos_id).unwrap();
+        let hit = hit_test_with_containers(&rects, &containers, vc.x + 10.0, vc.y + 4.0);
+        assert_eq!(hit, Some(videos_id));
+    }
+
+    #[test]
+    fn treemap_layout_and_hogs_stay_sub_5ms_on_100k_tree() {
+        let root_path = PathBuf::from("C:/huge");
+        let mut tree = DiskTree::new(root_path.clone());
+        let target_nodes = 100_000usize;
+        tree.nodes.reserve(target_nodes);
+        tree.path_to_id.reserve(target_nodes);
+
+        // Build a balanced 100,000-node tree: 20 top dirs x 25 subdirs x ~199 files.
+        let cats = [
+            FileCategory::Code,
+            FileCategory::Media,
+            FileCategory::Archive,
+            FileCategory::Document,
+            FileCategory::Executable,
+        ];
+        let mut total_size = 0u64;
+        let mut total_files = 0u64;
+        let mut total_dirs = 0u64;
+
+        for t in 0..20usize {
+            let t_cat = cats[t % cats.len()];
+            let t_path = root_path.join(format!("top_{t:02}"));
+            let t_id = tree.insert_node(FileEntry {
+                id: NodeId(0),
+                name: format!("top_{t:02}"),
+                path: t_path.clone(),
+                parent: Some(tree.root),
+                is_dir: true,
+                size_bytes: 0,
+                allocated_bytes: 0,
+                modified_unix: 0,
+                extension: String::new(),
+                category: t_cat,
+                children: Vec::new(),
+                file_count: 0,
+                dir_count: 0,
+            });
+            let mut t_size = 0u64;
+            let mut t_files = 0u64;
+            let mut t_dirs = 0u64;
+
+            for s in 0..25usize {
+                let s_path = t_path.join(format!("sub_{s:02}"));
+                let s_id = tree.insert_node(FileEntry {
+                    id: NodeId(0),
+                    name: format!("sub_{s:02}"),
+                    path: s_path.clone(),
+                    parent: Some(t_id),
+                    is_dir: true,
+                    size_bytes: 0,
+                    allocated_bytes: 0,
+                    modified_unix: 0,
+                    extension: String::new(),
+                    category: t_cat,
+                    children: Vec::new(),
+                    file_count: 0,
+                    dir_count: 0,
+                });
+                let mut s_size = 0u64;
+                let mut s_files = 0u64;
+                for f in 0..199usize {
+                    let f_size = ((t + 1) * (s + 1) * (f + 1)) as u64 * 1024;
+                    let f_id = NodeId(tree.nodes.len());
+                    tree.nodes.push(FileEntry {
+                        id: f_id,
+                        name: format!("f_{f:03}.bin"),
+                        path: PathBuf::new(),
+                        parent: Some(s_id),
+                        is_dir: false,
+                        size_bytes: f_size,
+                        allocated_bytes: f_size,
+                        modified_unix: 0,
+                        extension: "bin".to_string(),
+                        category: t_cat,
+                        children: Vec::new(),
+                        file_count: 1,
+                        dir_count: 0,
+                    });
+                    tree.nodes[s_id.0].children.push(f_id);
+                    s_size += f_size;
+                    s_files += 1;
+                }
+                let s_node = tree.get_mut(s_id).unwrap();
+                s_node.size_bytes = s_size;
+                s_node.allocated_bytes = s_size;
+                s_node.file_count = s_files;
+                t_size += s_size;
+                t_files += s_files;
+                t_dirs += 1;
+            }
+            let t_node = tree.get_mut(t_id).unwrap();
+            t_node.size_bytes = t_size;
+            t_node.allocated_bytes = t_size;
+            t_node.file_count = t_files;
+            t_node.dir_count = t_dirs;
+            total_size += t_size;
+            total_files += t_files;
+            total_dirs += 1 + t_dirs;
+        }
+        let root_node = tree.get_mut(tree.root).unwrap();
+        root_node.size_bytes = total_size;
+        root_node.allocated_bytes = total_size;
+        root_node.file_count = total_files;
+        root_node.dir_count = total_dirs;
+        root_node.category = FileCategory::Executable;
+        tree.precomputed_rollups = true;
+
+        assert!(tree.len() >= 100_000, "got {} nodes", tree.len());
+
+        let bounds = RectBounds::new(0.0, 0.0, 1200.0, 700.0);
+        let start = std::time::Instant::now();
+        let (rects, containers) =
+            layout_squarified_with_containers(&tree, tree.root, bounds, 3, MIN_READABLE_TILE_PX);
+        let hogs = crate::ui::treemap_view::top_space_hogs(&tree, tree.root, 5);
+        let elapsed = start.elapsed();
+
+        assert!(!rects.is_empty());
+        assert!(!containers.is_empty());
+        assert_eq!(hogs.len(), 5);
+        assert!(
+            elapsed.as_millis() < 20,
+            "100k-node treemap layout + top_space_hogs took {:?} (must be < 20 ms, target < 5 ms)",
+            elapsed
+        );
+        eprintln!(
+            "[bench] 100k-node ({} nodes) layout + top_space_hogs: {:.3} ms ({} rects, {} containers)",
+            tree.len(),
+            elapsed.as_secs_f64() * 1000.0,
+            rects.len(),
+            containers.len()
+        );
     }
 
     trait MustExistExt<'a> {

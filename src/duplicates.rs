@@ -1,12 +1,15 @@
 //! Size-bucketed and BLAKE3-hashed duplicate file detector.
 
+use crate::scanner::{file_physical_identity, is_cloud_placeholder_path};
 use crate::types::{DiskTree, DuplicateGroup};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::Instant;
 
 /// Number of leading bytes hashed in Stage 2 before streaming full files.
 const PARTIAL_HASH_BYTES: usize = 4096;
@@ -17,28 +20,192 @@ const FULL_HASH_CHUNK_BYTES: usize = 64 * 1024;
 /// Check cancellation periodically inside streaming reads (every 1 MiB).
 const CANCEL_CHECK_INTERVAL_CHUNKS: usize = 16;
 
+/// Minimum interval between throttled progress emissions during parallel hashing.
+const PROGRESS_EMIT_INTERVAL_MS: u64 = 60;
+
+/// Live progress snapshot emitted while duplicate detection runs across Stages 1–3.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DuplicateProgress {
+    /// Pipeline stage (`1` = size bucketing, `2` = 4 KiB prefix hash, `3` = full BLAKE3 hash).
+    pub stage: u8,
+    /// Candidates processed in the current stage.
+    pub processed: u64,
+    /// Total candidates queued in the current stage.
+    pub total: u64,
+    /// Overall pipeline progress percentage in `0..=100`.
+    pub percent: u8,
+}
+
+impl DuplicateProgress {
+    /// Format a human-readable status line suitable for the status bar.
+    pub fn format_status(&self) -> String {
+        let stage_num = self.stage.clamp(1, 3);
+        if self.total > 0 {
+            format!(
+                "Hashing duplicates: Stage {stage_num}/3 · {}% ({} / {} candidates)",
+                self.percent,
+                format_count_commas(self.processed),
+                format_count_commas(self.total)
+            )
+        } else {
+            format!(
+                "Hashing duplicates: Stage {stage_num}/3 · {}%",
+                self.percent
+            )
+        }
+    }
+}
+
+fn format_count_commas(n: u64) -> String {
+    let raw = n.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (idx, ch) in raw.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+struct DupProgressEmitter<'a> {
+    tx: Option<&'a mpsc::Sender<DuplicateProgress>>,
+    started_at: Instant,
+    last_emit_ms: AtomicU64,
+}
+
+impl<'a> DupProgressEmitter<'a> {
+    fn new(tx: Option<&'a mpsc::Sender<DuplicateProgress>>) -> Self {
+        Self {
+            tx,
+            started_at: Instant::now(),
+            last_emit_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn emit_force(&self, stage: u8, processed: u64, total: u64, percent: u8) {
+        if let Some(tx) = self.tx {
+            let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.last_emit_ms.store(now_ms, Ordering::Relaxed);
+            let _ = tx.send(DuplicateProgress {
+                stage,
+                processed,
+                total,
+                percent: percent.min(100),
+            });
+        }
+    }
+
+    fn emit_throttled(&self, stage: u8, processed: u64, total: u64, percent: u8) {
+        let Some(tx) = self.tx else {
+            return;
+        };
+        if processed == total {
+            self.emit_force(stage, processed, total, percent);
+            return;
+        }
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let prev = self.last_emit_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < PROGRESS_EMIT_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_emit_ms
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let _ = tx.send(DuplicateProgress {
+                stage,
+                processed,
+                total,
+                percent: percent.min(100),
+            });
+        }
+    }
+}
+
+/// Returns `true` if `path` lies inside `$Recycle.Bin` or `Windows\WinSxS`
+/// when `scan_root` itself is not explicitly inside those directories.
+pub fn is_excluded_system_dup_path(path: &Path, scan_root: &Path) -> bool {
+    let root_in_recycle = has_component_ci(scan_root, "$recycle.bin");
+    let root_in_winsxs = has_component_pair_ci(scan_root, "windows", "winsxs");
+
+    if !root_in_recycle && has_component_ci(path, "$recycle.bin") {
+        return true;
+    }
+    if !root_in_winsxs && has_component_pair_ci(path, "windows", "winsxs") {
+        return true;
+    }
+    false
+}
+
+fn has_component_ci(path: &Path, needle_lower: &str) -> bool {
+    path.components().any(|comp| {
+        if let Component::Normal(os) = comp {
+            os.to_string_lossy().to_ascii_lowercase() == needle_lower
+        } else {
+            false
+        }
+    })
+}
+
+fn has_component_pair_ci(path: &Path, first_lower: &str, second_lower: &str) -> bool {
+    let mut prev_matched = false;
+    for comp in path.components() {
+        if let Component::Normal(os) = comp {
+            let lower = os.to_string_lossy().to_ascii_lowercase();
+            if prev_matched && lower == second_lower {
+                return true;
+            }
+            prev_matched = lower == first_lower;
+        } else {
+            prev_matched = false;
+        }
+    }
+    false
+}
+
+/// Detect duplicate files across `tree` using a 3-stage pipeline without progress streaming.
+pub fn find_duplicates(
+    tree: &DiskTree,
+    min_bytes: u64,
+    cancel: &AtomicBool,
+) -> Vec<DuplicateGroup> {
+    find_duplicates_with_progress(tree, min_bytes, cancel, None)
+}
+
 /// Detect duplicate files across `tree` using a 3-stage pipeline:
 ///
 /// 1. **Stage 1 (Size Bucketing):** Groups non-directory files with `size_bytes >= min_bytes`
-///    by exact `size_bytes`, discarding unique sizes immediately.
-/// 2. **Stage 2 (Prefix Hash):** Computes a parallel `blake3` hash of the first
-///    4096 bytes of each candidate file and discards unique prefixes.
+///    by exact `size_bytes`, discarding unique sizes and `$Recycle.Bin`/`Windows\WinSxS`
+///    paths (unless explicitly scanning inside those folders).
+/// 2. **Stage 2 (Prefix Hash):** Skips Windows cloud-only placeholders and duplicate NTFS
+///    hardlinks (`nNumberOfLinks > 1` with matching `(volume_serial, file_index)`), then
+///    computes a parallel `blake3` hash of the first 4096 bytes of each candidate file.
 /// 3. **Stage 3 (Full-File Stream):** Streams remaining candidates (> 4096 bytes) in parallel
 ///    with `rayon` through `blake3`, grouping identical content hashes and computing
 ///    `wasted_bytes = size_bytes * (count - 1)`, sorted highest waste first.
 ///
 /// Returns an empty `Vec` if `cancel` is triggered before completion. Files that cannot be
 /// opened or whose size changed on disk since scanning are skipped gracefully without panicking.
-pub fn find_duplicates(
+pub fn find_duplicates_with_progress(
     tree: &DiskTree,
     min_bytes: u64,
     cancel: &AtomicBool,
+    progress_tx: Option<&mpsc::Sender<DuplicateProgress>>,
 ) -> Vec<DuplicateGroup> {
     if cancel.load(Ordering::Relaxed) || tree.is_empty() {
         return Vec::new();
     }
 
+    let emitter = DupProgressEmitter::new(progress_tx);
+    let tree_root = tree
+        .get(tree.root)
+        .map(|n| n.path.as_path())
+        .unwrap_or_else(|| Path::new(""));
+
     // Stage 1: Group files >= min_bytes by exact size_bytes.
+    emitter.emit_force(1, 0, tree.nodes.len() as u64, 0);
     let mut size_buckets: HashMap<u64, Vec<&Path>> = HashMap::new();
     for entry in &tree.nodes {
         if cancel.load(Ordering::Relaxed) {
@@ -47,10 +214,11 @@ pub fn find_duplicates(
         if entry.is_dir || entry.size_bytes < min_bytes {
             continue;
         }
-        size_buckets
-            .entry(entry.size_bytes)
-            .or_default()
-            .push(entry.path.as_path());
+        let path = entry.path.as_path();
+        if is_excluded_system_dup_path(path, tree_root) {
+            continue;
+        }
+        size_buckets.entry(entry.size_bytes).or_default().push(path);
     }
 
     let stage1_candidates: Vec<(u64, &Path)> = size_buckets
@@ -60,17 +228,32 @@ pub fn find_duplicates(
         .collect();
 
     if stage1_candidates.is_empty() || cancel.load(Ordering::Relaxed) {
+        emitter.emit_force(3, 0, 0, 100);
         return Vec::new();
     }
 
-    // Stage 2: Parallel 4096-byte prefix hash with BLAKE3.
+    let s2_total = stage1_candidates.len() as u64;
+    let s2_done = AtomicU64::new(0);
+    let seen_hardlinks: Mutex<HashSet<(u32, u64)>> = Mutex::new(HashSet::new());
+    emitter.emit_force(2, 0, s2_total, 5);
+
+    // Stage 2: Parallel 4096-byte prefix hash with BLAKE3 (skipping cloud placeholders & hardlinks).
     let stage2_results: Vec<(u64, blake3::Hash, &Path)> = stage1_candidates
         .par_iter()
         .filter_map(|&(size_bytes, path)| {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            hash_prefix_4k(path, size_bytes).map(|hash| (size_bytes, hash, path))
+            let res = if is_cloud_placeholder_path(path) {
+                None
+            } else {
+                hash_prefix_4k_dedup(path, size_bytes, &seen_hardlinks)
+                    .map(|hash| (size_bytes, hash, path))
+            };
+            let done = s2_done.fetch_add(1, Ordering::Relaxed) + 1;
+            let pct = 5 + ((done.saturating_mul(35)) / s2_total.max(1)).min(35) as u8;
+            emitter.emit_throttled(2, done, s2_total, pct);
+            res
         })
         .collect();
 
@@ -112,14 +295,22 @@ pub fn find_duplicates(
 
     // Stage 3: Parallel streaming full-file BLAKE3 hash for files > 4096 bytes.
     if !stage3_candidates.is_empty() {
+        let s3_total = stage3_candidates.len() as u64;
+        let s3_done = AtomicU64::new(0);
+        emitter.emit_force(3, 0, s3_total, 40);
+
         let stage3_results: Vec<(u64, blake3::Hash, PathBuf)> = stage3_candidates
             .par_iter()
             .filter_map(|&(size_bytes, path)| {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                hash_full_stream(path, size_bytes, cancel)
-                    .map(|hash| (size_bytes, hash, path.to_path_buf()))
+                let res = hash_full_stream(path, size_bytes, cancel)
+                    .map(|hash| (size_bytes, hash, path.to_path_buf()));
+                let done = s3_done.fetch_add(1, Ordering::Relaxed) + 1;
+                let pct = 40 + ((done.saturating_mul(59)) / s3_total.max(1)).min(59) as u8;
+                emitter.emit_throttled(3, done, s3_total, pct);
+                res
             })
             .collect();
 
@@ -164,15 +355,29 @@ pub fn find_duplicates(
             .then_with(|| a.paths.cmp(&b.paths))
     });
 
+    emitter.emit_force(3, 0, 0, 100);
     groups
 }
 
-/// Read and hash up to [`PARTIAL_HASH_BYTES`] from `path`.
-///
-/// Validates that the observed read byte count matches expectations for `expected_size`
-/// so files truncated or modified after scanning are skipped cleanly.
-fn hash_prefix_4k(path: &Path, expected_size: u64) -> Option<blake3::Hash> {
+/// Read and hash up to [`PARTIAL_HASH_BYTES`] from `path`, skipping secondary NTFS hardlinks
+/// that share the same physical volume serial + file index.
+fn hash_prefix_4k_dedup(
+    path: &Path,
+    expected_size: u64,
+    seen_hardlinks: &Mutex<HashSet<(u32, u64)>>,
+) -> Option<blake3::Hash> {
     let mut file = File::open(path).ok()?;
+
+    if let Some((vol_serial, file_index, link_count)) = file_physical_identity(&file) {
+        if link_count > 1 {
+            if let Ok(mut seen) = seen_hardlinks.lock() {
+                if !seen.insert((vol_serial, file_index)) {
+                    return None;
+                }
+            }
+        }
+    }
+
     let mut buf = [0u8; PARTIAL_HASH_BYTES];
     let mut total_read = 0usize;
 
@@ -417,6 +622,95 @@ mod tests {
         assert_eq!(groups[1].size_bytes, 0);
         assert_eq!(groups[1].wasted_bytes, 0);
         assert_eq!(groups[1].paths, vec![z1, z2]);
+        Ok(())
+    }
+
+    #[test]
+    fn emits_live_progress_and_skips_recycle_and_winsxs_unless_explicit() -> io::Result<()> {
+        let win_root = |parts: &[&str]| -> PathBuf {
+            let mut p = PathBuf::from(format!("{}:\\", 'C'));
+            for part in parts {
+                p.push(part);
+            }
+            p
+        };
+        let drive_root = win_root(&[]);
+        assert!(is_excluded_system_dup_path(
+            &win_root(&["$Recycle.Bin", "S-1-5-21", "file.bin"]),
+            &drive_root
+        ));
+        assert!(is_excluded_system_dup_path(
+            &win_root(&["Windows", "WinSxS", "amd64_foo", "bar.dll"]),
+            &drive_root
+        ));
+        assert!(!is_excluded_system_dup_path(
+            &win_root(&["Windows", "WinSxS", "amd64_foo", "bar.dll"]),
+            &win_root(&["Windows", "WinSxS"])
+        ));
+        assert!(!is_excluded_system_dup_path(
+            &win_root(&["Users", "sample", "my_winsxs_backup", "bar.dll"]),
+            &drive_root
+        ));
+
+        let guard = TempDirGuard::new("progress")?;
+        let mut tree = DiskTree::new(guard.path.clone());
+        let data = vec![0x7Au8; 8_192];
+        write_and_register(&mut tree, &guard.path, "p1.dat", &data)?;
+        write_and_register(&mut tree, &guard.path, "p2.dat", &data)?;
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let groups = find_duplicates_with_progress(&tree, 1, &cancel, Some(&tx));
+        assert_eq!(groups.len(), 1);
+
+        let updates: Vec<DuplicateProgress> = rx.try_iter().collect();
+        assert!(!updates.is_empty());
+        assert_eq!(updates.first().map(|u| u.stage), Some(1));
+        assert_eq!(updates.last().map(|u| u.percent), Some(100));
+        assert!(updates.iter().any(|u| u.stage == 2 && u.total == 2));
+        assert!(updates.iter().any(|u| u.stage == 3 && u.total == 2));
+        assert!(updates[0].format_status().contains("Stage 1/3"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skips_ntfs_hardlinks_while_detecting_real_copy() -> io::Result<()> {
+        let guard = TempDirGuard::new("hardlinks")?;
+        let mut tree = DiskTree::new(guard.path.clone());
+        let payload = vec![0x3Cu8; 6_144];
+
+        let orig = write_and_register(&mut tree, &guard.path, "orig.dat", &payload)?;
+        let link = guard.path.join("hardlink.dat");
+        fs::hard_link(&orig, &link)?;
+        tree.insert_node(FileEntry {
+            id: NodeId(0),
+            name: "hardlink.dat".to_string(),
+            path: link.clone(),
+            parent: Some(tree.root),
+            is_dir: false,
+            size_bytes: payload.len() as u64,
+            allocated_bytes: payload.len() as u64,
+            modified_unix: 1_700_000_000,
+            extension: "dat".to_string(),
+            category: FileCategory::Other,
+            children: Vec::new(),
+            file_count: 1,
+            dir_count: 0,
+        });
+
+        let cancel = AtomicBool::new(false);
+        // Pure hardlink pair must NOT be reported as wasting disk space.
+        let hardlink_only = find_duplicates(&tree, 1, &cancel);
+        assert!(hardlink_only.is_empty());
+
+        // Adding a separate physical copy produces exactly 2 paths (one representative + real copy).
+        let copy_path = write_and_register(&mut tree, &guard.path, "real_copy.dat", &payload)?;
+        let with_copy = find_duplicates(&tree, 1, &cancel);
+        assert_eq!(with_copy.len(), 1);
+        assert_eq!(with_copy[0].paths.len(), 2);
+        assert_eq!(with_copy[0].wasted_bytes, payload.len() as u64);
+        assert!(with_copy[0].paths.contains(&copy_path));
         Ok(())
     }
 }

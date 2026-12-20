@@ -10,6 +10,9 @@ pub struct NodeId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileCategory {
     Code,
+    Script,
+    ConfigData,
+    Model3D,
     Media,
     Archive,
     Document,
@@ -19,24 +22,77 @@ pub enum FileCategory {
 }
 
 impl FileCategory {
+    /// Fixed count of all category variants for array-backed histograms.
+    pub const COUNT: usize = 10;
+
+    /// Ordered list of all file categories used by legends and aggregate counters.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Code,
+        Self::Script,
+        Self::ConfigData,
+        Self::Model3D,
+        Self::Media,
+        Self::Archive,
+        Self::Document,
+        Self::Executable,
+        Self::System,
+        Self::Other,
+    ];
+
+    /// Dense array slot `0..Self::COUNT` corresponding to this category.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Code => 0,
+            Self::Script => 1,
+            Self::ConfigData => 2,
+            Self::Model3D => 3,
+            Self::Media => 4,
+            Self::Archive => 5,
+            Self::Document => 6,
+            Self::Executable => 7,
+            Self::System => 8,
+            Self::Other => 9,
+        }
+    }
+
+    /// Reconstruct category from dense slot index `0..Self::COUNT`.
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Code,
+            1 => Self::Script,
+            2 => Self::ConfigData,
+            3 => Self::Model3D,
+            4 => Self::Media,
+            5 => Self::Archive,
+            6 => Self::Document,
+            7 => Self::Executable,
+            8 => Self::System,
+            _ => Self::Other,
+        }
+    }
+
     /// Classify a file from its lowercased extension (without leading dot).
     pub fn from_extension(ext: &str) -> Self {
         match ext.to_ascii_lowercase().as_str() {
-            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "cs" | "go"
-            | "java" | "kt" | "rb" | "php" | "sh" | "ps1" | "bat" | "cmd" | "sql" | "html"
-            | "css" | "scss" | "json" | "toml" | "yaml" | "yml" | "xml" | "lua" => Self::Code,
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" | "mp3"
-            | "wav" | "flac" | "ogg" | "aac" | "m4a" | "mp4" | "mkv" | "avi" | "mov" | "webm"
-            | "glb" | "gltf" | "obj" | "fbx" => Self::Media,
-            "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" => {
-                Self::Archive
-            }
-            "txt" | "md" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv"
-            | "rtf" | "odt" | "epub" => Self::Document,
+            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "cc" | "cxx" | "h"
+            | "hpp" | "hxx" | "cs" | "go" | "java" | "kt" | "rb" | "php" | "au3" | "swift"
+            | "dart" | "zig" | "asm" | "s" | "html" | "css" | "scss" => Self::Code,
+            "ps1" | "psm1" | "psd1" | "bat" | "cmd" | "sh" | "bash" | "zsh" | "fish" | "vbs"
+            | "vbe" | "ahk" | "lua" => Self::Script,
+            "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml" | "ini" | "cfg" | "conf" | "sql"
+            | "sqlite" | "db" | "csv" | "tsv" | "env" => Self::ConfigData,
+            "glb" | "gltf" | "obj" | "fbx" | "stl" | "step" | "stp" | "blend" | "3mf" | "ply"
+            | "dae" | "usd" | "usda" | "usdz" => Self::Model3D,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" | "tif"
+            | "heic" | "avif" | "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "mp4" | "mkv"
+            | "avi" | "mov" | "webm" | "wmv" => Self::Media,
+            "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" | "vdi"
+            | "vhdx" | "vhd" | "qcow2" | "vmdk" | "img" => Self::Archive,
+            "txt" | "md" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "rtf"
+            | "odt" | "epub" => Self::Document,
             "exe" | "msi" | "dll" | "so" | "dylib" | "appx" | "msix" | "com" => Self::Executable,
-            "sys" | "ini" | "cfg" | "reg" | "log" | "tmp" | "bak" | "dmp" | "pdb" | "lock" => {
-                Self::System
-            }
+            "sys" | "reg" | "log" | "tmp" | "bak" | "dmp" | "pdb" | "lock" | "gguf"
+            | "safetensors" | "onnx" | "bin" => Self::System,
             _ => Self::Other,
         }
     }
@@ -45,10 +101,13 @@ impl FileCategory {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Code => "Code",
+            Self::Script => "Scripts",
+            Self::ConfigData => "Config/Data",
+            Self::Model3D => "3D Models",
             Self::Media => "Media",
-            Self::Archive => "Archive",
-            Self::Document => "Document",
-            Self::Executable => "Executable",
+            Self::Archive => "Archives",
+            Self::Document => "Documents",
+            Self::Executable => "Programs",
             Self::System => "System",
             Self::Other => "Other",
         }
@@ -80,6 +139,9 @@ pub struct DiskTree {
     pub root: NodeId,
     pub path_to_id: HashMap<PathBuf, NodeId>,
     pub name_index: HashMap<String, Vec<NodeId>>,
+    /// `true` when every directory already stores bottom-up rolled-up `size_bytes` and dominant `category`.
+    #[serde(default)]
+    pub precomputed_rollups: bool,
 }
 
 impl DiskTree {
@@ -119,6 +181,7 @@ impl DiskTree {
             root: root_id,
             path_to_id,
             name_index,
+            precomputed_rollups: false,
         }
     }
 
@@ -432,6 +495,7 @@ pub enum AppViewMode {
     #[default]
     SplitExplorerTreemap,
     Duplicates,
+    Cleanup,
     Search,
     CompareDiff,
 }
@@ -674,13 +738,13 @@ mod tests {
         );
 
         let mut nav = NavigationHistory::new(PathBuf::from("C:\\"));
-        nav.visit(PathBuf::from("D:\\Work"));
-        nav.visit(PathBuf::from("D:\\Work\\Notes"));
+        nav.visit(PathBuf::from("C:\\Users"));
+        nav.visit(PathBuf::from("C:\\Users\\tango"));
         assert!(nav.can_back());
         assert!(!nav.can_forward());
-        assert_eq!(nav.go_back(), Some(PathBuf::from("D:\\Work")));
+        assert_eq!(nav.go_back(), Some(PathBuf::from("C:\\Users")));
         assert!(nav.can_forward());
-        assert_eq!(nav.go_forward(), Some(PathBuf::from("D:\\Work\\Notes")));
+        assert_eq!(nav.go_forward(), Some(PathBuf::from("C:\\Users\\tango")));
 
         let summary = PreviewContent::ArchiveSummary {
             entries: vec![ArchiveEntry {

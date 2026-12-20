@@ -7,7 +7,9 @@
 use crate::diff::{compare_directories, DirectoryDiffSummary};
 use crate::preview::load_preview;
 use crate::treemap::{
-    breadcrumbs_for, category_color, category_color_shaded, layout_squarified, RectBounds,
+    breadcrumbs_for, category_color, category_color_shaded, layout_squarified_with_containers,
+    FolderContainer, RectBounds, FOLDER_HEADER_HEIGHT, FOLDER_HEADER_MIN_H, FOLDER_HEADER_MIN_W,
+    MIN_READABLE_TILE_PX,
 };
 use crate::types::{
     ArchiveEntry, DiffStatus, DiskTree, DuplicateGroup, FileCategory, FileEntry, NodeId,
@@ -583,6 +585,126 @@ fn draw_status_bar(
     );
 }
 
+fn lighten_c(c: Color32, amt: f32) -> Color32 {
+    let b = |ch: u8| -> u8 {
+        ((ch as f32) + (255.0 - ch as f32) * amt.clamp(0.0, 1.0))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(b(c.r()), b(c.g()), b(c.b()), c.a())
+}
+
+fn darken_c(c: Color32, amt: f32) -> Color32 {
+    let factor = (1.0 - amt.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let s = |ch: u8| -> u8 { ((ch as f32) * factor).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(s(c.r()), s(c.g()), s(c.b()), c.a())
+}
+
+fn draw_cushion_rect(canvas: &mut ProofCanvas, x: f32, y: f32, w: f32, h: f32, base: Color32) {
+    if w >= 10.0 && h >= 10.0 {
+        let Some(rect) = SkiaRect::from_xywh(x, y, w, h) else {
+            return;
+        };
+        let top = lighten_c(base, 0.12);
+        let bottom = darken_c(base, 0.14);
+        let shader = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(x, y),
+            tiny_skia::Point::from_xy(x, y + h),
+            vec![
+                tiny_skia::GradientStop::new(0.0, to_skia_color(top)),
+                tiny_skia::GradientStop::new(1.0, to_skia_color(bottom)),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        );
+        if let Some(grad) = shader {
+            let paint = Paint {
+                shader: grad,
+                anti_alias: false,
+                ..Paint::default()
+            };
+            canvas
+                .pixmap
+                .fill_rect(rect, &paint, Transform::identity(), None);
+        } else {
+            canvas.fill_rect(x, y, w, h, base);
+        }
+        canvas.fill_rect(
+            x + 1.0,
+            y + 1.0,
+            (w - 2.0).max(0.0),
+            1.0,
+            Color32::from_white_alpha(28),
+        );
+    } else {
+        canvas.fill_rect(x, y, w, h, base);
+    }
+}
+
+fn draw_folder_containers(
+    canvas: &mut ProofCanvas,
+    theme: &TangoTheme,
+    containers: &[FolderContainer],
+) {
+    for c in containers {
+        let [cr, cg, cb, ca] = category_color_shaded(c.category, c.depth);
+        let base = Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
+        let header_bg = darken_c(base, 0.28);
+        canvas.fill_rect(c.x, c.y, c.w, c.h, darken_c(base, 0.42));
+        let hh = FOLDER_HEADER_HEIGHT.min(c.h);
+        canvas.fill_rect(c.x, c.y, c.w, hh, header_bg);
+        canvas.fill_rect(
+            c.x + 1.0,
+            c.y + 1.0,
+            (c.w - 2.0).max(0.0),
+            1.0,
+            Color32::from_white_alpha(30),
+        );
+        canvas.stroke_rect(c.x, c.y, c.w, c.h, 1.0, theme.bg_canvas);
+
+        if c.w >= FOLDER_HEADER_MIN_W && c.h >= FOLDER_HEADER_MIN_H {
+            let ink = adaptive_text_color(header_bg);
+            let show_size = c.w >= 120.0;
+            let avail_name_w = if show_size {
+                (c.w - 68.0).max(28.0)
+            } else {
+                (c.w - 10.0).max(24.0)
+            };
+            let max_chars = (avail_name_w / 6.0).floor().max(4.0) as usize;
+            let name_txt = truncate_middle(&format!("{}/", c.label), max_chars);
+            let clip = [
+                c.x + 3.0,
+                c.y + 1.0,
+                (c.w - 6.0).max(0.0),
+                (hh - 2.0).max(0.0),
+            ];
+            canvas.text(
+                c.x + 5.0,
+                c.y + 2.5,
+                name_txt,
+                10.5,
+                false,
+                ink,
+                TextAlign::Left,
+                Some(clip),
+            );
+            if show_size {
+                let sub_ink = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 210);
+                canvas.text(
+                    c.x + c.w - 5.0,
+                    c.y + 3.0,
+                    format_bytes(c.size_bytes),
+                    9.5,
+                    false,
+                    sub_ink,
+                    TextAlign::Right,
+                    Some(clip),
+                );
+            }
+        }
+    }
+}
+
 fn draw_squarified_tiles(
     canvas: &mut ProofCanvas,
     theme: &TangoTheme,
@@ -593,7 +715,7 @@ fn draw_squarified_tiles(
     for r in rects {
         let [cr, cg, cb, ca] = category_color_shaded(r.category, r.depth);
         let fill = Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
-        canvas.fill_rect(r.x, r.y, r.w, r.h, fill);
+        draw_cushion_rect(canvas, r.x, r.y, r.w, r.h, fill);
         if r.w >= 6.0 && r.h >= 6.0 {
             canvas.stroke_rect(r.x, r.y, r.w, r.h, 1.0, theme.bg_canvas);
         }
@@ -610,8 +732,74 @@ fn draw_squarified_tiles(
         }
 
         if r.w >= 54.0 && r.h >= 22.0 {
+            let is_grouped_tail = r.label.starts_with('+') && r.label.ends_with(" smaller");
+            let is_dir = !is_grouped_tail && tree.get(r.node_id).map(|e| e.is_dir).unwrap_or(false);
+            let clip = [
+                r.x + 2.0,
+                r.y + 2.0,
+                (r.w - 4.0).max(0.0),
+                (r.h - 4.0).max(0.0),
+            ];
+
+            if is_dir && r.w >= FOLDER_HEADER_MIN_W && r.h >= FOLDER_HEADER_MIN_H {
+                let header_bg = darken_c(fill, 0.28);
+                canvas.fill_rect(r.x, r.y, r.w, FOLDER_HEADER_HEIGHT, header_bg);
+                canvas.fill_rect(
+                    r.x + 1.0,
+                    r.y + FOLDER_HEADER_HEIGHT,
+                    (r.w - 2.0).max(0.0),
+                    1.0,
+                    Color32::from_black_alpha(64),
+                );
+                let h_ink = adaptive_text_color(header_bg);
+                let max_chars = ((r.w - 10.0) / 6.0).floor().max(4.0) as usize;
+                let h_name = truncate_middle(&format!("{}/", r.label), max_chars);
+                let h_clip = [r.x + 3.0, r.y, (r.w - 6.0).max(0.0), FOLDER_HEADER_HEIGHT];
+                canvas.text(
+                    r.x + 5.0,
+                    r.y + 2.5,
+                    h_name,
+                    10.5,
+                    false,
+                    h_ink,
+                    TextAlign::Left,
+                    Some(h_clip),
+                );
+
+                let b_ink = adaptive_text_color(fill);
+                let sub = if r.w >= 124.0 {
+                    format!("{} ({:.1}%)", format_bytes(r.size_bytes), r.share_pct)
+                } else {
+                    format_bytes(r.size_bytes)
+                };
+                canvas.text(
+                    r.x + 5.0,
+                    r.y + FOLDER_HEADER_HEIGHT + 4.0,
+                    sub,
+                    10.5,
+                    false,
+                    Color32::from_rgba_unmultiplied(b_ink.r(), b_ink.g(), b_ink.b(), 230),
+                    TextAlign::Left,
+                    Some(clip),
+                );
+                if r.h >= 58.0 && r.w >= 96.0 {
+                    if let Some(entry) = tree.get(r.node_id) {
+                        canvas.text(
+                            r.x + 5.0,
+                            r.y + FOLDER_HEADER_HEIGHT + 18.0,
+                            format!("{} files", entry.file_count),
+                            9.5,
+                            false,
+                            Color32::from_rgba_unmultiplied(b_ink.r(), b_ink.g(), b_ink.b(), 190),
+                            TextAlign::Left,
+                            Some(clip),
+                        );
+                    }
+                }
+                continue;
+            }
+
             let ink = adaptive_text_color(fill);
-            let is_dir = tree.get(r.node_id).map(|e| e.is_dir).unwrap_or(false);
             let raw_name = if is_dir {
                 format!("{}/", r.label)
             } else {
@@ -624,12 +812,6 @@ fn draw_squarified_tiles(
             };
             let max_chars = ((r.w - 10.0) / (font_size * 0.56)).floor().max(4.0) as usize;
             let name_txt = truncate_middle(&raw_name, max_chars);
-            let clip = [
-                r.x + 2.0,
-                r.y + 2.0,
-                (r.w - 4.0).max(0.0),
-                (r.h - 4.0).max(0.0),
-            ];
 
             canvas.text(
                 r.x + 5.0,
@@ -737,18 +919,21 @@ fn draw_category_legend(canvas: &mut ProofCanvas, theme: &TangoTheme, x: f32, y:
         TextAlign::Left,
         None,
     );
-    let cats = [
-        FileCategory::Code,
-        FileCategory::Media,
-        FileCategory::Archive,
-        FileCategory::Document,
-        FileCategory::Executable,
-        FileCategory::System,
-        FileCategory::Other,
-    ];
-    let mut cx = x + 88.0;
+    let cats = FileCategory::ALL;
+    let total_estimated: f32 = cats
+        .iter()
+        .map(|c| (c.label().len() as f32 * 5.8 + 24.0).max(56.0))
+        .sum();
+    let avail = (w - 94.0).max(320.0);
+    let scale = if total_estimated > avail {
+        avail / total_estimated
+    } else {
+        1.0
+    };
+    let mut cx = x + 84.0;
     for cat in cats {
         let [r, g, b, a] = category_color(cat);
+        let item_w = ((cat.label().len() as f32 * 5.8 + 24.0).max(56.0)) * scale;
         canvas.fill_rounded_rect(
             cx,
             y + 10.0,
@@ -758,7 +943,7 @@ fn draw_category_legend(canvas: &mut ProofCanvas, theme: &TangoTheme, x: f32, y:
             Color32::from_rgba_unmultiplied(r, g, b, a),
         );
         canvas.text(
-            cx + 13.0,
+            cx + 12.0,
             y + 7.0,
             cat.label(),
             11.0,
@@ -767,7 +952,7 @@ fn draw_category_legend(canvas: &mut ProofCanvas, theme: &TangoTheme, x: f32, y:
             TextAlign::Left,
             None,
         );
-        cx += 84.0;
+        cx += item_w;
     }
 }
 
@@ -1103,7 +1288,9 @@ fn render_split_explorer_treemap(
     canvas.draw_panel(tm_x, tm_y, tm_w, tm_h, theme.bg_canvas, theme.border_subtle);
 
     let bounds = RectBounds::new(tm_x + 3.0, tm_y + 3.0, tm_w - 6.0, tm_h - 6.0);
-    let rects = layout_squarified(tree, tree.root, bounds, 4, 8.0);
+    let (rects, containers) =
+        layout_squarified_with_containers(tree, tree.root, bounds, 4, MIN_READABLE_TILE_PX);
+    draw_folder_containers(&mut canvas, &theme, &containers);
     draw_squarified_tiles(&mut canvas, &theme, tree, &rects, selected_id);
 
     // Bottom Inspector strip (y=668..864)
@@ -1410,9 +1597,11 @@ fn render_treemap_drilldown(
     canvas.draw_panel(px, tm_y, pw, tm_h, theme.bg_canvas, theme.border_subtle);
 
     let bounds = RectBounds::new(px + 3.0, tm_y + 3.0, pw - 6.0, tm_h - 6.0);
-    let rects = layout_squarified(tree, drill_root, bounds, 4, 8.0);
+    let (rects, containers) =
+        layout_squarified_with_containers(tree, drill_root, bounds, 4, MIN_READABLE_TILE_PX);
     let largest_rect = rects.iter().max_by_key(|r| r.size_bytes);
     let highlight_id = largest_rect.map(|r| r.node_id);
+    draw_folder_containers(&mut canvas, &theme, &containers);
     draw_squarified_tiles(&mut canvas, &theme, tree, &rects, highlight_id);
 
     // Dedicated non-overlapping summary strip for the true largest tile
@@ -3052,6 +3241,33 @@ fn render_compare_diff_archive(
         qx += cw + 8.0;
     }
     canvas.fill_rounded_rect(
+        tbl_x + tbl_w - 174.0,
+        chip_bar_y + 4.0,
+        82.0,
+        22.0,
+        4.0,
+        theme.bg_elevated,
+    );
+    canvas.stroke_rounded_rect(
+        tbl_x + tbl_w - 174.0,
+        chip_bar_y + 4.0,
+        82.0,
+        22.0,
+        4.0,
+        1.0,
+        theme.border_subtle,
+    );
+    canvas.text(
+        tbl_x + tbl_w - 133.0,
+        chip_bar_y + 9.0,
+        "Watch: Off",
+        10.5,
+        false,
+        theme.text_secondary,
+        TextAlign::Center,
+        None,
+    );
+    canvas.fill_rounded_rect(
         tbl_x + tbl_w - 86.0,
         chip_bar_y + 4.0,
         76.0,
@@ -3474,7 +3690,7 @@ mod tests {
     }
 
     fn build_realistic_fixture() -> (DiskTree, Vec<DuplicateGroup>) {
-        let root_path = PathBuf::from("D:\\DemoWorkspace");
+        let root_path = PathBuf::from("C:/TangoWorkspace");
         let mut tree = DiskTree::new(root_path.clone());
 
         let media = tree.insert_node(FileEntry {
@@ -3483,22 +3699,19 @@ mod tests {
             path: root_path.join("Media"),
             parent: Some(tree.root),
             is_dir: true,
-            size_bytes: 5_420_000_000,
-            allocated_bytes: 5_420_000_000,
-            modified_unix: 1_732_200_000,
+            size_bytes: 4_800_000_000,
+            allocated_bytes: 4_800_000_000,
+            modified_unix: 1_730_000_000,
             extension: String::new(),
             category: FileCategory::Other,
             children: Vec::new(),
-            file_count: 6,
+            file_count: 3,
             dir_count: 0,
         });
-        for (name, sz, ts) in [
-            ("4k_master_render.mp4", 2_650_000_000u64, 1_732_100_000),
-            ("studio_session.wav", 1_120_000_000, 1_731_500_000),
-            ("trailer_cut_v2.mp4", 680_000_000, 1_730_900_000),
-            ("cover_art_4k.png", 440_000_000, 1_730_400_000),
-            ("trailer_cut_copy.mp4", 680_000_000, 1_732_000_000),
-            ("b_roll_sample.png", 180_000_000, 1_729_800_000),
+        for (name, sz) in [
+            ("4k_master_render.mp4", 3_100_000_000u64),
+            ("studio_session.wav", 1_100_000_000),
+            ("cover_art.png", 600_000_000),
         ] {
             tree.insert_node(FileEntry {
                 id: NodeId(0),
@@ -3508,17 +3721,13 @@ mod tests {
                 is_dir: false,
                 size_bytes: sz,
                 allocated_bytes: sz,
-                modified_unix: ts,
+                modified_unix: 1_730_000_000,
                 extension: name.rsplit('.').next().unwrap_or("").to_string(),
                 category: FileCategory::Media,
                 children: Vec::new(),
                 file_count: 1,
                 dir_count: 0,
             });
-        }
-        if let Some(m) = tree.get_mut(media) {
-            m.size_bytes = 5_750_000_000;
-            m.allocated_bytes = 5_750_000_000;
         }
 
         let builds = tree.insert_node(FileEntry {
@@ -3527,51 +3736,24 @@ mod tests {
             path: root_path.join("Builds"),
             parent: Some(tree.root),
             is_dir: true,
-            size_bytes: 3_150_000_000,
-            allocated_bytes: 3_150_000_000,
-            modified_unix: 1_731_900_000,
+            size_bytes: 2_600_000_000,
+            allocated_bytes: 2_600_000_000,
+            modified_unix: 1_728_000_000,
             extension: String::new(),
             category: FileCategory::Other,
             children: Vec::new(),
-            file_count: 4,
+            file_count: 2,
             dir_count: 0,
         });
-        let arc1 = root_path.join("Builds").join("release_v2.zip");
-        let arc2 = root_path.join("Builds").join("release_v2_backup.zip");
-        let bin1 = root_path.join("Builds").join("app_installer.exe");
-        let bin2 = root_path.join("Builds").join("symbols_bundle.tar.gz");
-        for (name, p, sz, ts, ext, cat) in [
-            (
-                "release_v2.zip",
-                &arc1,
-                1_300_000_000u64,
-                1_710_000_000,
-                "zip",
-                FileCategory::Archive,
-            ),
+        let arc1 = root_path.join("Builds/release_v2.zip");
+        let arc2 = root_path.join("Builds/release_v2_backup.zip");
+        for (name, p, sz, ts) in [
+            ("release_v2.zip", &arc1, 1_300_000_000u64, 1_710_000_000),
             (
                 "release_v2_backup.zip",
                 &arc2,
                 1_300_000_000u64,
                 1_728_000_000,
-                "zip",
-                FileCategory::Archive,
-            ),
-            (
-                "symbols_bundle.tar.gz",
-                &bin2,
-                340_000_000,
-                1_731_200_000,
-                "gz",
-                FileCategory::Archive,
-            ),
-            (
-                "app_installer.exe",
-                &bin1,
-                210_000_000,
-                1_731_800_000,
-                "exe",
-                FileCategory::Executable,
             ),
         ] {
             tree.insert_node(FileEntry {
@@ -3583,8 +3765,8 @@ mod tests {
                 size_bytes: sz,
                 allocated_bytes: sz,
                 modified_unix: ts,
-                extension: ext.to_string(),
-                category: cat,
+                extension: "zip".to_string(),
+                category: FileCategory::Archive,
                 children: Vec::new(),
                 file_count: 1,
                 dir_count: 0,
@@ -3597,21 +3779,18 @@ mod tests {
             path: root_path.join("src"),
             parent: Some(tree.root),
             is_dir: true,
-            size_bytes: 2_240_000_000,
-            allocated_bytes: 2_240_000_000,
-            modified_unix: 1_732_500_000,
+            size_bytes: 1_450_000_000,
+            allocated_bytes: 1_450_000_000,
+            modified_unix: 1_732_000_000,
             extension: String::new(),
             category: FileCategory::Other,
             children: Vec::new(),
-            file_count: 5,
+            file_count: 2,
             dir_count: 0,
         });
         for (name, sz, cat) in [
-            ("scanner_engine.rs", 680_000_000u64, FileCategory::Code),
-            ("treemap_layout.rs", 490_000_000, FileCategory::Code),
-            ("diff_planner.rs", 380_000_000, FileCategory::Code),
-            ("ui_renderer.rs", 360_000_000, FileCategory::Code),
-            ("tangolens.exe", 330_000_000, FileCategory::Executable),
+            ("engine.rs", 950_000_000u64, FileCategory::Code),
+            ("tangolens.exe", 500_000_000u64, FileCategory::Executable),
         ] {
             tree.insert_node(FileEntry {
                 id: NodeId(0),
@@ -3621,7 +3800,7 @@ mod tests {
                 is_dir: false,
                 size_bytes: sz,
                 allocated_bytes: sz,
-                modified_unix: 1_732_500_000,
+                modified_unix: 1_732_000_000,
                 extension: name.rsplit('.').next().unwrap_or("").to_string(),
                 category: cat,
                 children: Vec::new(),
@@ -3630,154 +3809,36 @@ mod tests {
             });
         }
 
-        let docs_dir = tree.insert_node(FileEntry {
+        tree.insert_node(FileEntry {
             id: NodeId(0),
-            name: "Docs".to_string(),
-            path: root_path.join("Docs"),
+            name: "Architecture_Spec.pdf".to_string(),
+            path: root_path.join("Architecture_Spec.pdf"),
             parent: Some(tree.root),
-            is_dir: true,
-            size_bytes: 1_420_000_000,
-            allocated_bytes: 1_420_000_000,
-            modified_unix: 1_729_400_000,
-            extension: String::new(),
-            category: FileCategory::Other,
+            is_dir: false,
+            size_bytes: 750_000_000,
+            allocated_bytes: 750_000_000,
+            modified_unix: 1_725_000_000,
+            extension: "pdf".to_string(),
+            category: FileCategory::Document,
             children: Vec::new(),
-            file_count: 4,
+            file_count: 1,
             dir_count: 0,
         });
-        let doc1 = root_path.join("Docs").join("Architecture_Spec.pdf");
-        let doc2 = root_path.join("Docs").join("Architecture_Spec_copy.pdf");
-        for (name, p, sz, ts, ext, cat) in [
-            (
-                "Architecture_Spec.pdf",
-                &doc1,
-                460_000_000u64,
-                1_720_000_000,
-                "pdf",
-                FileCategory::Document,
-            ),
-            (
-                "Architecture_Spec_copy.pdf",
-                &doc2,
-                460_000_000u64,
-                1_729_200_000,
-                "pdf",
-                FileCategory::Document,
-            ),
-            (
-                "Release_Notes.md",
-                &root_path.join("Docs").join("Release_Notes.md"),
-                280_000_000,
-                1_729_400_000,
-                "md",
-                FileCategory::Document,
-            ),
-            (
-                "User_Guide.pdf",
-                &root_path.join("Docs").join("User_Guide.pdf"),
-                220_000_000,
-                1_728_100_000,
-                "pdf",
-                FileCategory::Document,
-            ),
-        ] {
-            tree.insert_node(FileEntry {
-                id: NodeId(0),
-                name: name.to_string(),
-                path: p.clone(),
-                parent: Some(docs_dir),
-                is_dir: false,
-                size_bytes: sz,
-                allocated_bytes: sz,
-                modified_unix: ts,
-                extension: ext.to_string(),
-                category: cat,
-                children: Vec::new(),
-                file_count: 1,
-                dir_count: 0,
-            });
-        }
-
-        let cache_dir = tree.insert_node(FileEntry {
-            id: NodeId(0),
-            name: "System".to_string(),
-            path: root_path.join("System"),
-            parent: Some(tree.root),
-            is_dir: true,
-            size_bytes: 920_000_000,
-            allocated_bytes: 920_000_000,
-            modified_unix: 1_732_300_000,
-            extension: String::new(),
-            category: FileCategory::Other,
-            children: Vec::new(),
-            file_count: 3,
-            dir_count: 0,
-        });
-        for (name, sz, ext, cat) in [
-            (
-                "index_cache.bin",
-                420_000_000u64,
-                "bin",
-                FileCategory::System,
-            ),
-            (
-                "symbols_store.pdb",
-                310_000_000,
-                "pdb",
-                FileCategory::System,
-            ),
-            ("runtime_log.log", 190_000_000, "log", FileCategory::Other),
-        ] {
-            tree.insert_node(FileEntry {
-                id: NodeId(0),
-                name: name.to_string(),
-                path: root_path.join("System").join(name),
-                parent: Some(cache_dir),
-                is_dir: false,
-                size_bytes: sz,
-                allocated_bytes: sz,
-                modified_unix: 1_732_300_000,
-                extension: ext.to_string(),
-                category: cat,
-                children: Vec::new(),
-                file_count: 1,
-                dir_count: 0,
-            });
-        }
 
         if let Some(root) = tree.get_mut(tree.root) {
-            root.size_bytes = 13_480_000_000;
-            root.allocated_bytes = 13_480_000_000;
-            root.file_count = 22;
-            root.dir_count = 5;
+            root.size_bytes = 9_600_000_000;
+            root.allocated_bytes = 9_600_000_000;
+            root.file_count = 8;
+            root.dir_count = 3;
         }
 
-        let dups = vec![
-            DuplicateGroup {
-                size_bytes: 1_300_000_000,
-                hash_hex: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-                    .to_string(),
-                paths: vec![arc1, arc2],
-                wasted_bytes: 1_300_000_000,
-            },
-            DuplicateGroup {
-                size_bytes: 680_000_000,
-                hash_hex: "a73f2c90418db6e54c73110e889b2d3c4e5f60718293a4b5c6d7e8f901234567"
-                    .to_string(),
-                paths: vec![
-                    root_path.join("Media").join("trailer_cut_v2.mp4"),
-                    root_path.join("Media").join("trailer_cut_copy.mp4"),
-                ],
-                wasted_bytes: 680_000_000,
-            },
-            DuplicateGroup {
-                size_bytes: 460_000_000,
-                hash_hex: "3e4c9a12b87d65f0291a83c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708"
-                    .to_string(),
-                paths: vec![doc1, doc2],
-                wasted_bytes: 460_000_000,
-            },
-        ];
+        let dups = vec![DuplicateGroup {
+            size_bytes: 1_300_000_000,
+            hash_hex: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                .to_string(),
+            paths: vec![arc1, arc2],
+            wasted_bytes: 1_300_000_000,
+        }];
 
         (tree, dups)
     }

@@ -26,6 +26,8 @@ pub enum InspectorAction {
     ToggleHexMode,
     /// User clicked a child entry inside a folder breakdown summary.
     SelectChildName(String),
+    /// User confirmed moving the inspected item to the OS Recycle Bin.
+    RecyclePath(PathBuf),
 }
 
 /// Persistent UI state for the inspector panel.
@@ -34,6 +36,7 @@ pub struct InspectorState {
     pub force_hex: bool,
     pub show_line_numbers: bool,
     pub copied_notice: Option<String>,
+    pub confirm_recycle_path: Option<PathBuf>,
 }
 
 impl InspectorState {
@@ -43,6 +46,7 @@ impl InspectorState {
             force_hex: false,
             show_line_numbers: true,
             copied_notice: None,
+            confirm_recycle_path: None,
         }
     }
 }
@@ -399,6 +403,44 @@ pub fn render_inspector(
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if let Some(entry) = selected_entry {
+                    let protected = crate::triage::is_protected_system_path(&entry.path);
+                    if protected {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(
+                                egui::RichText::new("Protected").color(theme.text_muted),
+                            ),
+                        )
+                        .on_hover_text(
+                            "Protected OS/system path — Recycle Bin disabled for safety",
+                        );
+                    } else {
+                        let is_confirm = state.confirm_recycle_path.as_ref() == Some(&entry.path);
+                        if is_confirm {
+                            if ui
+                                .button(
+                                    egui::RichText::new("Confirm Recycle")
+                                        .strong()
+                                        .color(theme.danger_text),
+                                )
+                                .on_hover_text("Send this item to the Windows Recycle Bin")
+                                .clicked()
+                            {
+                                state.confirm_recycle_path = None;
+                                action = InspectorAction::RecyclePath(entry.path.clone());
+                            }
+                            if ui.button("Cancel").clicked() {
+                                state.confirm_recycle_path = None;
+                            }
+                        } else if ui
+                            .button(egui::RichText::new("Recycle").color(theme.danger_text))
+                            .on_hover_text("Move inspected file or folder to the OS Recycle Bin")
+                            .clicked()
+                        {
+                            state.confirm_recycle_path = Some(entry.path.clone());
+                        }
+                    }
+
                     if !entry.is_dir {
                         if ui
                             .selectable_label(state.force_hex, "Hex")
@@ -548,6 +590,40 @@ pub fn render_inspector(
                                 ))
                                 .small()
                                 .color(theme.text_primary),
+                            );
+                            ui.end_row();
+                        }
+
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        if let Some(triage) = crate::triage::classify_path(
+                            &entry.path,
+                            entry.is_dir,
+                            entry.size_bytes,
+                            entry.modified_unix,
+                            now_unix,
+                        ) {
+                            ui.label(
+                                egui::RichText::new("Assessment")
+                                    .small()
+                                    .color(theme.text_muted),
+                            );
+                            let tag_color = match triage.category {
+                                crate::triage::TriageCategory::SafeTempCache => theme.space_warn,
+                                crate::triage::TriageCategory::SystemProtected => theme.space_ok,
+                                _ => theme.accent,
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} ({}%) — {}",
+                                    triage.category.label(),
+                                    triage.confidence,
+                                    triage.reason
+                                ))
+                                .small()
+                                .color(tag_color),
                             );
                             ui.end_row();
                         }
